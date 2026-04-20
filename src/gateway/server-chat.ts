@@ -201,7 +201,7 @@ export type ChatRunState = {
   reasoningBuffers: Map<string, string>;
   deltaSentAt: Map<string, number>;
   /** Back-compat alias kept for older gateway plumbing that still expects this field name. */
-  deltaLastBroadcastLen: Map<string, string>;
+  deltaLastBroadcastLen: Map<string, number>;
   /** Signature of the last broadcast chat payload, used to avoid duplicate flushes. */
   deltaLastBroadcastSignature: Map<string, string>;
   abortedRuns: Map<string, number>;
@@ -215,7 +215,7 @@ export function createChatRunState(): ChatRunState {
   const reasoningBuffers = new Map<string, string>();
   const deltaSentAt = new Map<string, number>();
   const deltaLastBroadcastSignature = new Map<string, string>();
-  const deltaLastBroadcastLen = deltaLastBroadcastSignature;
+  const deltaLastBroadcastLen = new Map<string, number>();
   const abortedRuns = new Map<string, number>();
 
   const clear = () => {
@@ -224,6 +224,7 @@ export function createChatRunState(): ChatRunState {
     buffers.clear();
     reasoningBuffers.clear();
     deltaSentAt.clear();
+    deltaLastBroadcastLen.clear();
     deltaLastBroadcastSignature.clear();
     abortedRuns.clear();
   };

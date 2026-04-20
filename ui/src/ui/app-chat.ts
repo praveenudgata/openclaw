@@ -25,7 +25,10 @@ import { generateUUID } from "./uuid.ts";
 export type ChatHost = {
   client: GatewayBrowserClient | null;
   chatMessages: unknown[];
-  chatStream: string | null;
+  chatStream: string | Record<string, unknown> | null;
+  chatStreamStartedAt?: number | null;
+  chatStreamSegments?: Array<{ text: string; ts: number; message?: Record<string, unknown> }>;
+  toolStreamOrder?: string[];
   connected: boolean;
   chatMessage: string;
   chatAttachments: ChatAttachment[];

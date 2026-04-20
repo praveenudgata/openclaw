@@ -95,9 +95,11 @@ vi.mock("./controllers/chat.ts", async (importOriginal) => {
 });
 
 type TestGatewayHost = Parameters<typeof connectGateway>[0] & {
+  updateComplete?: Promise<unknown>;
   chatSideResult: unknown;
   chatSideResultTerminalRuns: Set<string>;
-  chatStream: string | null;
+  chatStream: string | Record<string, unknown> | null;
+  chatStreamStartedAt: number | null;
   chatToolMessages: Record<string, unknown>[];
   toolStreamById: Map<string, unknown>;
   toolStreamOrder: string[];

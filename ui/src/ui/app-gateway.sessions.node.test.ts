@@ -54,7 +54,14 @@ const { addExecApproval } = await vi.importActual<typeof import("./controllers/e
   "./controllers/exec-approval.ts",
 );
 
-function createHost() {
+type SessionMessageGatewayHost = Parameters<typeof handleGatewayEvent>[0] & {
+  chatStream: string | Record<string, unknown> | null;
+  chatStreamStartedAt: number | null;
+  chatStreamSegments: Array<{ text: string; ts: number; message?: Record<string, unknown> }>;
+  toolStreamOrder: string[];
+};
+
+function createHost(): SessionMessageGatewayHost {
   return {
     settings: {
       gatewayUrl: "ws://127.0.0.1:18789",
@@ -109,7 +116,7 @@ function createHost() {
     execApprovalQueue: [],
     execApprovalError: null,
     updateAvailable: null,
-  } as unknown as Parameters<typeof handleGatewayEvent>[0];
+  } as unknown as SessionMessageGatewayHost;
 }
 
 describe("handleGatewayEvent sessions.changed", () => {
