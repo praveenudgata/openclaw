@@ -1,4 +1,5 @@
 import { resolveSendableOutboundReplyParts } from "openclaw/plugin-sdk/reply-payload";
+import type { DroppedMediaItem } from "../../auto-reply/reply-payload.js";
 import { parseReplyDirectives } from "../../auto-reply/reply/reply-directives.js";
 import {
   formatBtwTextForExternalDelivery,
@@ -19,6 +20,7 @@ export type NormalizedOutboundPayload = {
   audioAsVoice?: boolean;
   interactive?: InteractiveReply;
   channelData?: Record<string, unknown>;
+  droppedMedia?: DroppedMediaItem[];
 };
 
 export type OutboundPayloadJson = {
@@ -123,7 +125,7 @@ function createOutboundPayloadPlanEntry(payload: ReplyPayload): OutboundPayloadP
     replyToCurrent: payload.replyToCurrent || parsed.replyToCurrent,
     audioAsVoice: Boolean(payload.audioAsVoice || parsed.audioAsVoice),
   };
-  if (!isRenderablePayload(normalizedPayload)) {
+  if (!isRenderablePayload(normalizedPayload) && !normalizedPayload.droppedMedia?.length) {
     return null;
   }
   const parts = resolveSendableOutboundReplyParts(normalizedPayload);
@@ -170,7 +172,8 @@ export function projectOutboundPayloadPlanForOutbound(
       !hasReplyPayloadContent(
         { ...payload, text, mediaUrls: entry.parts.mediaUrls },
         { hasChannelData: entry.hasChannelData },
-      )
+      ) &&
+      !payload.droppedMedia?.length
     ) {
       continue;
     }
@@ -180,6 +183,7 @@ export function projectOutboundPayloadPlanForOutbound(
       audioAsVoice: payload.audioAsVoice === true ? true : undefined,
       ...(entry.hasInteractive ? { interactive: payload.interactive } : {}),
       ...(entry.hasChannelData ? { channelData: payload.channelData } : {}),
+      ...(payload.droppedMedia?.length ? { droppedMedia: payload.droppedMedia } : {}),
     });
   }
   return normalizedPayloads;
@@ -225,6 +229,7 @@ export function summarizeOutboundPayloadForTransport(
     audioAsVoice: payload.audioAsVoice === true ? true : undefined,
     interactive: payload.interactive,
     channelData: payload.channelData,
+    droppedMedia: payload.droppedMedia,
   };
 }
 
