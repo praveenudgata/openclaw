@@ -15,7 +15,6 @@ import {
   setLastActiveSessionKey,
 } from "./app-settings.ts";
 import { handleAgentEvent, resetToolStream, type AgentEventPayload } from "./app-tool-stream.ts";
-import { shouldReloadHistoryForFinalEvent } from "./chat-event-reload.ts";
 import { parseChatSideResult, type ChatSideResult } from "./chat/side-result.ts";
 import { formatConnectError } from "./connect-error.ts";
 import { loadAgents, type AgentsState } from "./controllers/agents.ts";
@@ -448,10 +447,6 @@ function handleChatGatewayEvent(host: GatewayHost, payload: ChatEventPayload | u
   );
   if (deferredSessionKey && payloadSessionKey && deferredSessionKey === payloadSessionKey) {
     deferredReloadHost.pendingSessionMessageReloadSessionKey = null;
-  }
-  if (state === "final" && !historyReloaded && shouldReloadHistoryForFinalEvent(payload)) {
-    void loadChatHistory(host as unknown as ChatState);
-    return;
   }
   if (shouldReplayDeferredSessionMessageReload && !historyReloaded) {
     void loadChatHistory(host as unknown as ChatState);
