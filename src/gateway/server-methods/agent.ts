@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { listAgentIds, resolveAgentWorkspaceDir } from "../../agents/agent-scope.js";
+import { listAgentIds, resolveAgentDir, resolveAgentWorkspaceDir, resolveSessionAgentId } from "../../agents/agent-scope.js";
 import type { AgentInternalEvent } from "../../agents/internal-events.js";
 import {
   normalizeSpawnedRunMetadata,
@@ -58,7 +58,7 @@ import {
   normalizeMessageChannel,
 } from "../../utils/message-channel.js";
 import { resolveAssistantIdentity } from "../assistant-identity.js";
-import { MediaOffloadError, parseMessageWithAttachments } from "../chat-attachments.js";
+import { MediaOffloadError, parseMessageWithAttachments, describeOffloadedImagesForTextOnlyModel } from "../chat-attachments.js";
 import { resolveAssistantAvatarUrl } from "../control-ui-shared.js";
 import { ADMIN_SCOPE } from "../method-scopes.js";
 import { GATEWAY_CLIENT_CAPS, hasGatewayClientCap } from "../protocol/client-info.js";
@@ -394,19 +394,66 @@ export const agentHandlers: GatewayRequestHandlers = {
     const requestedBestEffortDeliver =
       typeof request.bestEffortDeliver === "boolean" ? request.bestEffortDeliver : undefined;
 
+    // Validate agentId and sessionKey early so that paid image-description
+    // model calls are never triggered for invalid request params.
+    const validatedAgentIdRaw = normalizeOptionalString(request.agentId) ?? "";
+    const validatedAgentId = validatedAgentIdRaw ? normalizeAgentId(validatedAgentIdRaw) : undefined;
+    if (validatedAgentId) {
+      const knownAgents = listAgentIds(cfg);
+      if (!knownAgents.includes(validatedAgentId)) {
+        respond(
+          false,
+          undefined,
+          errorShape(
+            ErrorCodes.INVALID_REQUEST,
+            `invalid agent params: unknown agent id "${request.agentId}"`,
+          ),
+        );
+        return;
+      }
+    }
+    const validatedSessionKeyRaw =
+      typeof request.sessionKey === "string" && request.sessionKey.trim()
+        ? request.sessionKey.trim()
+        : undefined;
+    if (
+      validatedSessionKeyRaw &&
+      classifySessionKeyShape(validatedSessionKeyRaw) === "malformed_agent"
+    ) {
+      respond(
+        false,
+        undefined,
+        errorShape(
+          ErrorCodes.INVALID_REQUEST,
+          `invalid agent params: malformed session key "${validatedSessionKeyRaw}"`,
+        ),
+      );
+      return;
+    }
+    if (validatedAgentId && validatedSessionKeyRaw) {
+      const sessionAgentId = resolveAgentIdFromSessionKey(validatedSessionKeyRaw);
+      if (sessionAgentId !== validatedAgentId) {
+        respond(
+          false,
+          undefined,
+          errorShape(
+            ErrorCodes.INVALID_REQUEST,
+            `invalid agent params: session key agent (${sessionAgentId}) does not match agentId (${validatedAgentId})`,
+          ),
+        );
+        return;
+      }
+    }
+
     let message = (request.message ?? "").trim();
     let images: Array<{ type: "image"; data: string; mimeType: string }> = [];
     let imageOrder: PromptImageOrderEntry[] = [];
     if (normalizedAttachments.length > 0) {
-      const requestedSessionKeyRaw =
-        typeof request.sessionKey === "string" && request.sessionKey.trim()
-          ? request.sessionKey.trim()
-          : undefined;
 
       let baseProvider: string | undefined;
       let baseModel: string | undefined;
-      if (requestedSessionKeyRaw) {
-        const { cfg: sessCfg, entry: sessEntry } = loadSessionEntry(requestedSessionKeyRaw);
+      if (validatedSessionKeyRaw) {
+        const { cfg: sessCfg, entry: sessEntry } = loadSessionEntry(validatedSessionKeyRaw);
         const modelRef = resolveSessionModelRef(sessCfg, sessEntry, undefined);
         baseProvider = modelRef.provider;
         baseModel = modelRef.model;
@@ -425,9 +472,32 @@ export const agentHandlers: GatewayRequestHandlers = {
           log: context.logGateway,
           supportsImages,
         });
-        message = parsed.message.trim();
-        images = parsed.images;
-        imageOrder = parsed.imageOrder;
+        // When the primary model is text-only, describe offloaded images using
+        // the configured imageModel so the agent can reason about image content.
+        // agentId and sessionKey have already been validated above.
+        if (!supportsImages && parsed.offloadedRefs.length > 0) {
+          const resolvedAgentDir = validatedSessionKeyRaw
+            ? (() => {
+              const sid = resolveSessionAgentId({ sessionKey: validatedSessionKeyRaw, config: cfg });
+              return sid ? resolveAgentDir(cfg, sid) : undefined;
+            })()
+            : validatedAgentId
+              ? resolveAgentDir(cfg, validatedAgentId)
+              : undefined;
+          const described = await describeOffloadedImagesForTextOnlyModel({
+            parsed,
+            cfg,
+            agentDir: resolvedAgentDir,
+            log: context.logGateway,
+          });
+          message = described.message.trim();
+          images = described.images;
+          imageOrder = described.imageOrder;
+        } else {
+          message = parsed.message.trim();
+          images = parsed.images;
+          imageOrder = parsed.imageOrder;
+        }
         // offloadedRefs are appended as text markers to `message`; the agent
         // runner will resolve them via detectAndLoadPromptImages.
       } catch (err) {
@@ -467,58 +537,15 @@ export const agentHandlers: GatewayRequestHandlers = {
       }
     }
 
-    const agentIdRaw = normalizeOptionalString(request.agentId) ?? "";
-    const agentId = agentIdRaw ? normalizeAgentId(agentIdRaw) : undefined;
-    if (agentId) {
-      const knownAgents = listAgentIds(cfg);
-      if (!knownAgents.includes(agentId)) {
-        respond(
-          false,
-          undefined,
-          errorShape(
-            ErrorCodes.INVALID_REQUEST,
-            `invalid agent params: unknown agent id "${request.agentId}"`,
-          ),
-        );
-        return;
-      }
-    }
+    const agentId = validatedAgentId;
 
-    const requestedSessionKeyRaw = normalizeOptionalString(request.sessionKey);
-    if (
-      requestedSessionKeyRaw &&
-      classifySessionKeyShape(requestedSessionKeyRaw) === "malformed_agent"
-    ) {
-      respond(
-        false,
-        undefined,
-        errorShape(
-          ErrorCodes.INVALID_REQUEST,
-          `invalid agent params: malformed session key "${requestedSessionKeyRaw}"`,
-        ),
-      );
-      return;
-    }
+    const requestedSessionKeyRaw = validatedSessionKeyRaw;
     let requestedSessionKey =
       requestedSessionKeyRaw ??
       resolveExplicitAgentSessionKey({
         cfg,
         agentId,
       });
-    if (agentId && requestedSessionKeyRaw) {
-      const sessionAgentId = resolveAgentIdFromSessionKey(requestedSessionKeyRaw);
-      if (sessionAgentId !== agentId) {
-        respond(
-          false,
-          undefined,
-          errorShape(
-            ErrorCodes.INVALID_REQUEST,
-            `invalid agent params: agent "${request.agentId}" does not match session key agent "${sessionAgentId}"`,
-          ),
-        );
-        return;
-      }
-    }
     let resolvedSessionId = normalizeOptionalString(request.sessionId);
     let sessionEntry: SessionEntry | undefined;
     let bestEffortDeliver = requestedBestEffortDeliver ?? false;
