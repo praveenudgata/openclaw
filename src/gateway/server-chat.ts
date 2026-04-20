@@ -198,9 +198,12 @@ export type ChatRunState = {
   registry: ChatRunRegistry;
   rawBuffers: Map<string, string>;
   buffers: Map<string, string>;
+  reasoningBuffers: Map<string, string>;
   deltaSentAt: Map<string, number>;
-  /** Length of text at the time of the last broadcast, used to avoid duplicate flushes. */
+  /** Back-compat alias kept for older gateway plumbing that still expects this field name. */
   deltaLastBroadcastLen: Map<string, number>;
+  /** Signature of the last broadcast chat payload, used to avoid duplicate flushes. */
+  deltaLastBroadcastSignature: Map<string, string>;
   abortedRuns: Map<string, number>;
   clear: () => void;
 };
@@ -209,7 +212,9 @@ export function createChatRunState(): ChatRunState {
   const registry = createChatRunRegistry();
   const rawBuffers = new Map<string, string>();
   const buffers = new Map<string, string>();
+  const reasoningBuffers = new Map<string, string>();
   const deltaSentAt = new Map<string, number>();
+  const deltaLastBroadcastSignature = new Map<string, string>();
   const deltaLastBroadcastLen = new Map<string, number>();
   const abortedRuns = new Map<string, number>();
 
@@ -217,8 +222,10 @@ export function createChatRunState(): ChatRunState {
     registry.clear();
     rawBuffers.clear();
     buffers.clear();
+    reasoningBuffers.clear();
     deltaSentAt.clear();
     deltaLastBroadcastLen.clear();
+    deltaLastBroadcastSignature.clear();
     abortedRuns.clear();
   };
 
@@ -226,8 +233,10 @@ export function createChatRunState(): ChatRunState {
     registry,
     rawBuffers,
     buffers,
+    reasoningBuffers,
     deltaSentAt,
     deltaLastBroadcastLen,
+    deltaLastBroadcastSignature,
     abortedRuns,
     clear,
   };
@@ -489,8 +498,9 @@ export function createAgentEventHandler({
   const clearBufferedChatState = (clientRunId: string) => {
     chatRunState.rawBuffers.delete(clientRunId);
     chatRunState.buffers.delete(clientRunId);
+    chatRunState.reasoningBuffers.delete(clientRunId);
     chatRunState.deltaSentAt.delete(clientRunId);
-    chatRunState.deltaLastBroadcastLen.delete(clientRunId);
+    chatRunState.deltaLastBroadcastSignature.delete(clientRunId);
   };
 
   const clearPendingTerminalLifecycleError = (runId: string) => {
@@ -680,6 +690,33 @@ export function createAgentEventHandler({
     pendingTerminalLifecycleErrors.set(evt.runId, timer);
   };
 
+  const resolveBufferedReasoningText = (clientRunId: string) =>
+    stripInlineDirectiveTagsForDisplay(chatRunState.reasoningBuffers.get(clientRunId) ?? "").text.trim();
+
+  const buildAssistantChatMessage = (
+    clientRunId: string,
+    sourceRunId: string,
+    timestamp: number,
+  ) => {
+    const { text, shouldSuppressSilent } = resolveBufferedChatTextState(clientRunId, sourceRunId);
+    const reasoning = resolveBufferedReasoningText(clientRunId);
+    if ((!text || shouldSuppressSilent) && !reasoning) {
+      return undefined;
+    }
+    const content: Array<Record<string, unknown>> = [];
+    if (reasoning) {
+      content.push({ type: "thinking", thinking: reasoning });
+    }
+    if (text && !shouldSuppressSilent) {
+      content.push({ type: "text", text });
+    }
+    return {
+      role: "assistant",
+      content,
+      timestamp,
+    };
+  };
+
   const emitChatDelta = (
     sessionKey: string,
     clientRunId: string,
@@ -697,27 +734,18 @@ export function createAgentEventHandler({
       nextText: cleanedText,
       nextDelta: cleanedDelta,
     });
-    if (!mergedRawText) {
-      return;
-    }
-    chatRunState.rawBuffers.set(clientRunId, mergedRawText);
-    if (isSuppressedControlReplyText(mergedRawText)) {
-      chatRunState.buffers.set(clientRunId, "");
-      return;
-    }
-    if (isSuppressedControlReplyLeadFragment(mergedRawText)) {
-      chatRunState.buffers.set(clientRunId, mergedRawText);
-      return;
-    }
-    const mergedText = startsWithSilentToken(mergedRawText, SILENT_REPLY_TOKEN)
-      ? stripLeadingSilentToken(mergedRawText, SILENT_REPLY_TOKEN)
-      : mergedRawText;
-    chatRunState.buffers.set(clientRunId, mergedText);
-    if (isSuppressedControlReplyText(mergedText)) {
-      return;
-    }
-    if (isSuppressedControlReplyLeadFragment(mergedText)) {
-      return;
+    if (mergedRawText) {
+      chatRunState.rawBuffers.set(clientRunId, mergedRawText);
+      if (isSuppressedControlReplyText(mergedRawText)) {
+        chatRunState.buffers.set(clientRunId, "");
+      } else if (isSuppressedControlReplyLeadFragment(mergedRawText)) {
+        chatRunState.buffers.set(clientRunId, mergedRawText);
+      } else {
+        const mergedText = startsWithSilentToken(mergedRawText, SILENT_REPLY_TOKEN)
+          ? stripLeadingSilentToken(mergedRawText, SILENT_REPLY_TOKEN)
+          : mergedRawText;
+        chatRunState.buffers.set(clientRunId, mergedText);
+      }
     }
     if (shouldHideHeartbeatChatOutput(clientRunId, sourceRunId)) {
       return;
@@ -727,18 +755,30 @@ export function createAgentEventHandler({
     if (now - last < 150) {
       return;
     }
+    const { shouldSuppressSilent, shouldSuppressLeadFragment } = resolveBufferedChatTextState(
+      clientRunId,
+      sourceRunId,
+    );
+    const hasReasoning = Boolean(resolveBufferedReasoningText(clientRunId));
+    if (!hasReasoning && (shouldSuppressSilent || shouldSuppressLeadFragment)) {
+      return;
+    }
+    const message = buildAssistantChatMessage(clientRunId, sourceRunId, now);
+    if (!message) {
+      return;
+    }
+    const signature = JSON.stringify(message.content);
+    if (chatRunState.deltaLastBroadcastSignature.get(clientRunId) === signature) {
+      return;
+    }
     chatRunState.deltaSentAt.set(clientRunId, now);
-    chatRunState.deltaLastBroadcastLen.set(clientRunId, mergedText.length);
+    chatRunState.deltaLastBroadcastSignature.set(clientRunId, signature);
     const payload = {
       runId: clientRunId,
       sessionKey,
       seq,
       state: "delta" as const,
-      message: {
-        role: "assistant",
-        content: [{ type: "text", text: mergedText }],
-        timestamp: now,
-      },
+      message,
     };
     broadcast("chat", payload, { dropIfSlow: true });
     nodeSendToSession(sessionKey, "chat", payload);
@@ -747,16 +787,18 @@ export function createAgentEventHandler({
   const resolveBufferedChatTextState = (clientRunId: string, sourceRunId: string) => {
     const bufferedText = stripInlineDirectiveTagsForDisplay(
       chatRunState.buffers.get(clientRunId) ?? "",
-    ).text.trim();
+    ).text;
     const normalizedHeartbeatText = normalizeHeartbeatChatFinalText({
       runId: clientRunId,
       sourceRunId,
       text: bufferedText,
     });
-    const text = normalizedHeartbeatText.text.trim();
+    const text = normalizedHeartbeatText.text;
+    const checkText = text.trim();
     const shouldSuppressSilent =
-      normalizedHeartbeatText.suppress || isSuppressedControlReplyText(text);
-    return { text, shouldSuppressSilent };
+      normalizedHeartbeatText.suppress || isSuppressedControlReplyText(checkText);
+    const shouldSuppressLeadFragment = isSuppressedControlReplyLeadFragment(checkText);
+    return { text: checkText ? text : "", shouldSuppressSilent, shouldSuppressLeadFragment };
   };
 
   const flushBufferedChatDeltaIfNeeded = (
@@ -765,41 +807,37 @@ export function createAgentEventHandler({
     sourceRunId: string,
     seq: number,
   ) => {
-    const { text, shouldSuppressSilent } = resolveBufferedChatTextState(clientRunId, sourceRunId);
-    const shouldSuppressSilentLeadFragment = isSuppressedControlReplyLeadFragment(text);
-    const shouldSuppressHeartbeatStreaming = shouldHideHeartbeatChatOutput(
+    if (shouldHideHeartbeatChatOutput(clientRunId, sourceRunId)) {
+      return;
+    }
+    const { shouldSuppressSilent, shouldSuppressLeadFragment } = resolveBufferedChatTextState(
       clientRunId,
       sourceRunId,
     );
-    if (
-      !text ||
-      shouldSuppressSilent ||
-      shouldSuppressSilentLeadFragment ||
-      shouldSuppressHeartbeatStreaming
-    ) {
+    const hasReasoning = Boolean(resolveBufferedReasoningText(clientRunId));
+    if (!hasReasoning && (shouldSuppressSilent || shouldSuppressLeadFragment)) {
       return;
     }
-
-    const lastBroadcastLen = chatRunState.deltaLastBroadcastLen.get(clientRunId) ?? 0;
-    if (text.length <= lastBroadcastLen) {
-      return;
-    }
-
     const now = Date.now();
+    const message = buildAssistantChatMessage(clientRunId, sourceRunId, now);
+    if (!message) {
+      return;
+    }
+    const signature = JSON.stringify(message.content);
+    if (chatRunState.deltaLastBroadcastSignature.get(clientRunId) === signature) {
+      return;
+    }
+
     const flushPayload = {
       runId: clientRunId,
       sessionKey,
       seq,
       state: "delta" as const,
-      message: {
-        role: "assistant",
-        content: [{ type: "text", text }],
-        timestamp: now,
-      },
+      message,
     };
     broadcast("chat", flushPayload, { dropIfSlow: true });
     nodeSendToSession(sessionKey, "chat", flushPayload);
-    chatRunState.deltaLastBroadcastLen.set(clientRunId, text.length);
+    chatRunState.deltaLastBroadcastSignature.set(clientRunId, signature);
     chatRunState.deltaSentAt.set(clientRunId, now);
   };
 
@@ -813,15 +851,14 @@ export function createAgentEventHandler({
     stopReason?: string,
     errorKind?: ErrorKind,
   ) => {
-    const { text, shouldSuppressSilent } = resolveBufferedChatTextState(clientRunId, sourceRunId);
-    // Flush any throttled delta so streaming clients receive the complete text
-    // before the final event. The 150 ms throttle in emitChatDelta may have
-    // suppressed the most recent chunk, leaving the client with stale text.
-    // Only flush if the buffer has grown since the last broadcast to avoid duplicates.
+    // Flush any throttled delta so streaming clients receive the complete message
+    // before the final event.
     flushBufferedChatDeltaIfNeeded(sessionKey, clientRunId, sourceRunId, seq);
-    chatRunState.deltaLastBroadcastLen.delete(clientRunId);
+    const message = buildAssistantChatMessage(clientRunId, sourceRunId, Date.now());
+    chatRunState.deltaLastBroadcastSignature.delete(clientRunId);
     chatRunState.rawBuffers.delete(clientRunId);
     chatRunState.buffers.delete(clientRunId);
+    chatRunState.reasoningBuffers.delete(clientRunId);
     chatRunState.deltaSentAt.delete(clientRunId);
     if (jobState === "done") {
       const payload = {
@@ -830,14 +867,7 @@ export function createAgentEventHandler({
         seq,
         state: "final" as const,
         ...(stopReason && { stopReason }),
-        message:
-          text && !shouldSuppressSilent
-            ? {
-                role: "assistant",
-                content: [{ type: "text", text }],
-                timestamp: Date.now(),
-              }
-            : undefined,
+        message,
       };
       broadcast("chat", payload);
       nodeSendToSession(sessionKey, "chat", payload);
@@ -982,6 +1012,29 @@ export function createAgentEventHandler({
       }
       if (!isAborted && evt.stream === "assistant" && typeof evt.data?.text === "string") {
         emitChatDelta(sessionKey, clientRunId, evt.runId, evt.seq, evt.data.text, evt.data.delta);
+      }
+      if (!isAborted && evt.stream === "thinking" && typeof evt.data?.text === "string") {
+        const cleanedText = stripInlineDirectiveTagsForDisplay(evt.data.text).text;
+        const cleanedDelta =
+          typeof evt.data?.delta === "string"
+            ? stripInlineDirectiveTagsForDisplay(evt.data.delta).text
+            : "";
+        const previousReasoning = chatRunState.reasoningBuffers.get(clientRunId) ?? "";
+        const mergedReasoning = resolveMergedAssistantText({
+          previousText: previousReasoning,
+          nextText: cleanedText,
+          nextDelta: cleanedDelta,
+        });
+        if (mergedReasoning) {
+          chatRunState.reasoningBuffers.set(clientRunId, mergedReasoning);
+          emitChatDelta(
+            sessionKey,
+            clientRunId,
+            evt.runId,
+            evt.seq,
+            chatRunState.buffers.get(clientRunId) ?? "",
+          );
+        }
       }
     }
 

@@ -62,8 +62,8 @@ export type ChatProps = {
   messages: unknown[];
   sideResult?: ChatSideResult | null;
   toolMessages: unknown[];
-  streamSegments: Array<{ text: string; ts: number }>;
-  stream: string | null;
+  streamSegments: Array<{ text: string; ts: number; message?: unknown }>;
+  stream: string | Record<string, unknown> | null;
   streamStartedAt: number | null;
   assistantAvatarUrl?: string | null;
   draft: string;
@@ -1003,7 +1003,9 @@ export function renderChat(props: ChatProps) {
   const isBusy = props.sending || props.stream !== null;
   const canAbort = Boolean(props.canAbort && props.onAbort);
   const activeSession = props.sessions?.sessions?.find((row) => row.key === props.sessionKey);
-  const reasoningLevel = activeSession?.reasoningLevel ?? "off";
+  // Session list metadata can lag behind the active chat state during streaming.
+  // Fall back to the chat-scoped thinking level before hiding live reasoning.
+  const reasoningLevel = activeSession?.reasoningLevel ?? props.thinkingLevel ?? "off";
   const showReasoning = props.showThinking && reasoningLevel !== "off";
   const assistantIdentity = {
     name: props.assistantName,
@@ -1127,8 +1129,9 @@ export function renderChat(props: ChatProps) {
             }
             if (item.kind === "stream") {
               return renderStreamingGroup(
-                item.text,
+                item.message ?? item.text,
                 item.startedAt,
+                showReasoning,
                 props.onOpenSidebar,
                 assistantIdentity,
                 props.basePath,
@@ -1690,11 +1693,15 @@ function buildChatItems(props: ChatProps): Array<ChatItem | MessageGroup> {
   const segments = props.streamSegments ?? [];
   const maxLen = Math.max(segments.length, tools.length);
   for (let i = 0; i < maxLen; i++) {
-    if (i < segments.length && segments[i].text.trim().length > 0) {
+    if (
+      i < segments.length &&
+      (segments[i].text.trim().length > 0 || Boolean(segments[i].message))
+    ) {
       items.push({
         kind: "stream" as const,
         key: `stream-seg:${props.sessionKey}:${i}`,
         text: segments[i].text,
+        ...(segments[i].message ? { message: segments[i].message } : {}),
         startedAt: segments[i].ts,
       });
     }
@@ -1709,11 +1716,14 @@ function buildChatItems(props: ChatProps): Array<ChatItem | MessageGroup> {
 
   if (props.stream !== null) {
     const key = `stream:${props.sessionKey}:${props.streamStartedAt ?? "live"}`;
-    if (props.stream.trim().length > 0) {
+    const hasStreamText = typeof props.stream === "string" && props.stream.trim().length > 0;
+    const hasStreamMessage = !!props.stream && typeof props.stream === "object";
+    if (hasStreamText || hasStreamMessage) {
       items.push({
         kind: "stream",
         key,
-        text: props.stream,
+        text: typeof props.stream === "string" ? props.stream : extractTextCached(props.stream) ?? "",
+        ...(hasStreamMessage ? { message: props.stream } : {}),
         startedAt: props.streamStartedAt ?? Date.now(),
       });
     } else {

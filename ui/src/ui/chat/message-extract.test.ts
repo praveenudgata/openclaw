@@ -77,6 +77,11 @@ describe("extractTextCached", () => {
     expect(extractText(message)).toBeNull();
     expect(extractTextCached(message)).toBeNull();
   });
+
+  it("returns null for nullish messages", () => {
+    expect(extractText(null)).toBeNull();
+    expect(extractTextCached(null)).toBeNull();
+  });
 });
 
 describe("extractThinkingCached", () => {
@@ -95,5 +100,10 @@ describe("extractThinkingCached", () => {
     };
     expect(extractThinkingCached(message)).toBe("Plan A");
     expect(extractThinkingCached(message)).toBe("Plan A");
+  });
+
+  it("returns null for nullish messages", () => {
+    expect(extractThinking(null)).toBeNull();
+    expect(extractThinkingCached(null)).toBeNull();
   });
 });

@@ -17,6 +17,7 @@ const STARTUP_CHAT_HISTORY_RETRY_TIMEOUT_MS = 60_000;
 const STARTUP_CHAT_HISTORY_DEFAULT_RETRY_MS = 500;
 const STARTUP_CHAT_HISTORY_MAX_RETRY_MS = 5_000;
 const chatHistoryRequestVersions = new WeakMap<object, number>();
+const chatTimelineVersions = new WeakMap<object, number>();
 
 function beginChatHistoryRequest(state: ChatState): number {
   const key = state as object;
@@ -29,12 +30,30 @@ function isLatestChatHistoryRequest(state: ChatState, version: number): boolean 
   return chatHistoryRequestVersions.get(state as object) === version;
 }
 
+function getChatTimelineVersion(state: ChatState): number {
+  return chatTimelineVersions.get(state as object) ?? 0;
+}
+
+function bumpChatTimelineVersion(state: ChatState): number {
+  const key = state as object;
+  const nextVersion = getChatTimelineVersion(state) + 1;
+  chatTimelineVersions.set(key, nextVersion);
+  return nextVersion;
+}
+
 function shouldApplyChatHistoryResult(
   state: ChatState,
   version: number,
   sessionKey: string,
+  timelineVersion: number,
 ): boolean {
-  return isLatestChatHistoryRequest(state, version) && state.sessionKey === sessionKey;
+  return (
+    isLatestChatHistoryRequest(state, version) &&
+    state.sessionKey === sessionKey &&
+    getChatTimelineVersion(state) === timelineVersion &&
+    state.chatRunId === null &&
+    state.chatStreamStartedAt === null
+  );
 }
 
 function isSilentReplyStream(text: string): boolean {
@@ -71,8 +90,41 @@ function isSyntheticTranscriptRepairToolResult(message: unknown): boolean {
   return typeof text === "string" && text.trim() === SYNTHETIC_TRANSCRIPT_REPAIR_RESULT;
 }
 
+function isBackgroundTaskProgressText(text: string): boolean {
+  const trimmed = text.trim();
+  return (
+    trimmed.startsWith("Background task started:") ||
+    trimmed.startsWith("Background task update:")
+  );
+}
+
+function isBackgroundTaskProgressMirror(message: unknown): boolean {
+  if (!message || typeof message !== "object") {
+    return false;
+  }
+  const entry = message as Record<string, unknown>;
+  const role = normalizeLowercaseStringOrEmpty(entry.role);
+  if (role !== "assistant") {
+    return false;
+  }
+  const provider = normalizeLowercaseStringOrEmpty(entry.provider);
+  const model = normalizeLowercaseStringOrEmpty(entry.model);
+  if (provider !== "openclaw" || model !== "delivery-mirror") {
+    return false;
+  }
+  if (typeof entry.text === "string") {
+    return isBackgroundTaskProgressText(entry.text);
+  }
+  const text = extractText(message);
+  return typeof text === "string" && isBackgroundTaskProgressText(text);
+}
+
 function shouldHideHistoryMessage(message: unknown): boolean {
-  return isAssistantSilentReply(message) || isSyntheticTranscriptRepairToolResult(message);
+  return (
+    isAssistantSilentReply(message) ||
+    isSyntheticTranscriptRepairToolResult(message) ||
+    isBackgroundTaskProgressMirror(message)
+  );
 }
 
 function isRetryableStartupUnavailable(err: unknown, method: string): err is GatewayRequestError {
@@ -111,7 +163,7 @@ export type ChatState = {
   chatMessage: string;
   chatAttachments: ChatAttachment[];
   chatRunId: string | null;
-  chatStream: string | null;
+  chatStream: string | Record<string, unknown> | null;
   chatStreamStartedAt: number | null;
   lastError: string | null;
 };
@@ -142,6 +194,7 @@ export async function loadChatHistory(state: ChatState) {
   }
   const sessionKey = state.sessionKey;
   const requestVersion = beginChatHistoryRequest(state);
+  const timelineVersion = getChatTimelineVersion(state);
   const startedAt = Date.now();
   state.chatLoading = true;
   state.lastError = null;
@@ -158,7 +211,7 @@ export async function loadChatHistory(state: ChatState) {
         );
         break;
       } catch (err) {
-        if (!shouldApplyChatHistoryResult(state, requestVersion, sessionKey)) {
+        if (!shouldApplyChatHistoryResult(state, requestVersion, sessionKey, timelineVersion)) {
           return;
         }
         const withinStartupRetryWindow =
@@ -173,7 +226,7 @@ export async function loadChatHistory(state: ChatState) {
         throw err;
       }
     }
-    if (!shouldApplyChatHistoryResult(state, requestVersion, sessionKey)) {
+    if (!shouldApplyChatHistoryResult(state, requestVersion, sessionKey, timelineVersion)) {
       return;
     }
     const messages = Array.isArray(res.messages) ? res.messages : [];
@@ -185,7 +238,7 @@ export async function loadChatHistory(state: ChatState) {
     state.chatStream = null;
     state.chatStreamStartedAt = null;
   } catch (err) {
-    if (!shouldApplyChatHistoryResult(state, requestVersion, sessionKey)) {
+    if (!shouldApplyChatHistoryResult(state, requestVersion, sessionKey, timelineVersion)) {
       return;
     }
     if (isMissingOperatorReadScopeError(err)) {
@@ -291,6 +344,88 @@ function normalizeFinalAssistantMessage(message: unknown): Record<string, unknow
   });
 }
 
+function streamAssistantMessageFromValue(message: unknown): string | Record<string, unknown> | null {
+  const normalized = normalizeFinalAssistantMessage(message);
+  if (!normalized) {
+    const text = extractText(message);
+    return typeof text === "string" ? text : null;
+  }
+  if (!Array.isArray(normalized.content)) {
+    const text = extractText(normalized);
+    return typeof text === "string" ? text : normalized;
+  }
+  const hasNonTextContent = normalized.content.some((item) => {
+    if (!item || typeof item !== "object") {
+      return false;
+    }
+    return (item as { type?: unknown }).type !== "text";
+  });
+  if (hasNonTextContent) {
+    return normalized;
+  }
+  const text = extractText(normalized);
+  return typeof text === "string" ? text : normalized;
+}
+
+function buildStreamAssistantFallback(
+  stream: string | Record<string, unknown>,
+): Record<string, unknown> | null {
+  if (typeof stream === "string") {
+    if (!stream.trim() || isSilentReplyStream(stream)) {
+      return null;
+    }
+    return {
+      role: "assistant",
+      content: [{ type: "text", text: stream }],
+      timestamp: Date.now(),
+    };
+  }
+  return isAssistantSilentReply(stream) ? null : stream;
+}
+
+function mergeStreamingAssistantMessage(
+  previous: string | Record<string, unknown> | null,
+  next: string | Record<string, unknown>,
+): string | Record<string, unknown> {
+  if (!previous || typeof previous === "string") {
+    return next;
+  }
+  if (typeof next === "string") {
+    const previousContent = Array.isArray(previous.content) ? previous.content : [];
+    const thinkingBlocks = previousContent.filter(
+      (item): item is Record<string, unknown> =>
+        Boolean(item) && typeof item === "object" && (item as { type?: unknown }).type === "thinking",
+    );
+    if (thinkingBlocks.length === 0) {
+      return next;
+    }
+    return {
+      ...previous,
+      content: [...thinkingBlocks, { type: "text", text: next }],
+    };
+  }
+
+  const previousContent = Array.isArray(previous.content) ? previous.content : [];
+  const nextContent = Array.isArray(next.content) ? next.content : [];
+  const nextHasThinking = nextContent.some(
+    (item) => Boolean(item) && typeof item === "object" && (item as { type?: unknown }).type === "thinking",
+  );
+  if (nextHasThinking) {
+    return next;
+  }
+  const previousThinking = previousContent.filter(
+    (item): item is Record<string, unknown> =>
+      Boolean(item) && typeof item === "object" && (item as { type?: unknown }).type === "thinking",
+  );
+  if (previousThinking.length === 0) {
+    return next;
+  }
+  return {
+    ...next,
+    content: [...previousThinking, ...nextContent],
+  };
+}
+
 export async function sendChatMessage(
   state: ChatState,
   message: string,
@@ -322,6 +457,7 @@ export async function sendChatMessage(
     }
   }
 
+  bumpChatTimelineVersion(state);
   state.chatMessages = [
     ...state.chatMessages,
     {
@@ -425,48 +561,42 @@ export function handleChatEvent(state: ChatState, payload?: ChatEventPayload) {
   }
 
   if (payload.state === "delta") {
-    const next = extractText(payload.message);
+    const next = streamAssistantMessageFromValue(payload.message);
     if (typeof next === "string" && !isSilentReplyStream(next)) {
-      state.chatStream = next;
+      state.chatStream = mergeStreamingAssistantMessage(state.chatStream, next);
+    } else if (next && typeof next === "object" && !isAssistantSilentReply(next)) {
+      state.chatStream = mergeStreamingAssistantMessage(state.chatStream, next);
     }
   } else if (payload.state === "final") {
+    bumpChatTimelineVersion(state);
     const finalMessage = normalizeFinalAssistantMessage(payload.message);
     if (finalMessage && !isAssistantSilentReply(finalMessage)) {
       state.chatMessages = [...state.chatMessages, finalMessage];
-    } else if (state.chatStream?.trim() && !isSilentReplyStream(state.chatStream)) {
-      state.chatMessages = [
-        ...state.chatMessages,
-        {
-          role: "assistant",
-          content: [{ type: "text", text: state.chatStream }],
-          timestamp: Date.now(),
-        },
-      ];
+    } else if (state.chatStream) {
+      const fallbackMessage = buildStreamAssistantFallback(state.chatStream);
+      if (fallbackMessage) {
+        state.chatMessages = [...state.chatMessages, fallbackMessage];
+      }
     }
     state.chatStream = null;
     state.chatRunId = null;
     state.chatStreamStartedAt = null;
   } else if (payload.state === "aborted") {
+    bumpChatTimelineVersion(state);
     const normalizedMessage = normalizeAbortedAssistantMessage(payload.message);
     if (normalizedMessage && !isAssistantSilentReply(normalizedMessage)) {
       state.chatMessages = [...state.chatMessages, normalizedMessage];
     } else {
-      const streamedText = state.chatStream ?? "";
-      if (streamedText.trim() && !isSilentReplyStream(streamedText)) {
-        state.chatMessages = [
-          ...state.chatMessages,
-          {
-            role: "assistant",
-            content: [{ type: "text", text: streamedText }],
-            timestamp: Date.now(),
-          },
-        ];
+      const fallbackMessage = state.chatStream ? buildStreamAssistantFallback(state.chatStream) : null;
+      if (fallbackMessage) {
+        state.chatMessages = [...state.chatMessages, fallbackMessage];
       }
     }
     state.chatStream = null;
     state.chatRunId = null;
     state.chatStreamStartedAt = null;
   } else if (payload.state === "error") {
+    bumpChatTimelineVersion(state);
     state.chatStream = null;
     state.chatRunId = null;
     state.chatStreamStartedAt = null;

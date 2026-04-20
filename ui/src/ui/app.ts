@@ -173,8 +173,8 @@ export class OpenClawApp extends LitElement {
   @state() chatMessage = "";
   @state() chatMessages: unknown[] = [];
   @state() chatToolMessages: unknown[] = [];
-  @state() chatStreamSegments: Array<{ text: string; ts: number }> = [];
-  @state() chatStream: string | null = null;
+  @state() chatStreamSegments: Array<{ text: string; ts: number; message?: Record<string, unknown> }> = [];
+  @state() chatStream: string | Record<string, unknown> | null = null;
   @state() chatStreamStartedAt: number | null = null;
   @state() chatRunId: string | null = null;
   @state() chatSideResult: ChatSideResult | null = null;

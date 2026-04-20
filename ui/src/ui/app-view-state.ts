@@ -76,8 +76,8 @@ export type AppViewState = {
   chatAttachments: ChatAttachment[];
   chatMessages: unknown[];
   chatToolMessages: unknown[];
-  chatStreamSegments: Array<{ text: string; ts: number }>;
-  chatStream: string | null;
+  chatStreamSegments: Array<{ text: string; ts: number; message?: Record<string, unknown> }>;
+  chatStream: string | Record<string, unknown> | null;
   chatStreamStartedAt: number | null;
   chatRunId: string | null;
   chatSideResult: ChatSideResult | null;

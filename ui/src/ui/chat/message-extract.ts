@@ -18,6 +18,9 @@ function processMessageText(text: string, role: string): string {
 }
 
 export function extractText(message: unknown): string | null {
+  if (!message || typeof message !== "object") {
+    return null;
+  }
   const m = message as Record<string, unknown>;
   const role = typeof m.role === "string" ? m.role : "";
   const raw =
@@ -42,6 +45,9 @@ export function extractTextCached(message: unknown): string | null {
 }
 
 export function extractThinking(message: unknown): string | null {
+  if (!message || typeof message !== "object") {
+    return null;
+  }
   const m = message as Record<string, unknown>;
   const content = m.content;
   const parts: string[] = [];
@@ -86,6 +92,9 @@ export function extractThinkingCached(message: unknown): string | null {
 }
 
 export function extractRawText(message: unknown): string | null {
+  if (!message || typeof message !== "object") {
+    return null;
+  }
   const m = message as Record<string, unknown>;
   const content = m.content;
   if (typeof content === "string") {

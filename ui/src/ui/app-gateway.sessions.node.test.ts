@@ -54,7 +54,14 @@ const { addExecApproval } = await vi.importActual<typeof import("./controllers/e
   "./controllers/exec-approval.ts",
 );
 
-function createHost() {
+type SessionMessageGatewayHost = Parameters<typeof handleGatewayEvent>[0] & {
+  chatStream: string | Record<string, unknown> | null;
+  chatStreamStartedAt: number | null;
+  chatStreamSegments: Array<{ text: string; ts: number; message?: Record<string, unknown> }>;
+  toolStreamOrder: string[];
+};
+
+function createHost(): SessionMessageGatewayHost {
   return {
     settings: {
       gatewayUrl: "ws://127.0.0.1:18789",
@@ -101,11 +108,15 @@ function createHost() {
     serverVersion: null,
     sessionKey: "main",
     chatRunId: null,
+    chatStream: null,
+    chatStreamStartedAt: null,
+    chatStreamSegments: [],
+    toolStreamOrder: [],
     refreshSessionsAfterChat: new Set<string>(),
     execApprovalQueue: [],
     execApprovalError: null,
     updateAvailable: null,
-  } as unknown as Parameters<typeof handleGatewayEvent>[0];
+  } as unknown as SessionMessageGatewayHost;
 }
 
 describe("handleGatewayEvent sessions.changed", () => {
@@ -158,6 +169,23 @@ describe("handleGatewayEvent session.message", () => {
     expect(loadChatHistoryMock).not.toHaveBeenCalled();
   });
 
+  it("skips history reload while streaming state is still active without a run id", () => {
+    loadChatHistoryMock.mockReset();
+    const host = createHost();
+    host.sessionKey = "agent:qa:main";
+    host.chatStream = { role: "assistant", content: [{ type: "thinking", thinking: "..." }] };
+    host.chatStreamStartedAt = 123;
+
+    handleGatewayEvent(host, {
+      type: "event",
+      event: "session.message",
+      payload: { sessionKey: "agent:qa:main" },
+      seq: 1,
+    });
+
+    expect(loadChatHistoryMock).not.toHaveBeenCalled();
+  });
+
   it("ignores transcript updates for other sessions", () => {
     loadChatHistoryMock.mockReset();
     const host = createHost();
@@ -167,6 +195,29 @@ describe("handleGatewayEvent session.message", () => {
       type: "event",
       event: "session.message",
       payload: { sessionKey: "agent:qa:other" },
+      seq: 1,
+    });
+
+    expect(loadChatHistoryMock).not.toHaveBeenCalled();
+  });
+
+  it("ignores delivery-mirror background task progress transcript updates", () => {
+    loadChatHistoryMock.mockReset();
+    const host = createHost();
+    host.sessionKey = "agent:qa:main";
+
+    handleGatewayEvent(host, {
+      type: "event",
+      event: "session.message",
+      payload: {
+        sessionKey: "agent:qa:main",
+        message: {
+          role: "assistant",
+          provider: "openclaw",
+          model: "delivery-mirror",
+          content: [{ type: "text", text: "Background task update: ACP background task. Started." }],
+        },
+      },
       seq: 1,
     });
 

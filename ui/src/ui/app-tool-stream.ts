@@ -1,3 +1,4 @@
+import { extractTextCached } from "./chat/message-extract.ts";
 import { formatUnknownText, truncateText } from "./format.ts";
 import { normalizeLowercaseStringOrEmpty } from "./string-coerce.ts";
 
@@ -29,14 +30,36 @@ export type ToolStreamEntry = {
 type ToolStreamHost = {
   sessionKey: string;
   chatRunId: string | null;
-  chatStream: string | null;
+  chatStream: string | Record<string, unknown> | null;
   chatStreamStartedAt: number | null;
-  chatStreamSegments: Array<{ text: string; ts: number }>;
+  chatStreamSegments: Array<{ text: string; ts: number; message?: Record<string, unknown> }>;
   toolStreamById: Map<string, ToolStreamEntry>;
   toolStreamOrder: string[];
   chatToolMessages: Record<string, unknown>[];
   toolStreamSyncTimer: number | null;
 };
+
+function streamAssistantMessageFromValue(value: unknown): Record<string, unknown> | null {
+  if (!value || typeof value !== "object") {
+    return null;
+  }
+  const candidate = value as Record<string, unknown>;
+  const role = typeof candidate.role === "string" ? candidate.role.toLowerCase() : "assistant";
+  if (role !== "assistant") {
+    return null;
+  }
+  if (Array.isArray(candidate.content)) {
+    return candidate;
+  }
+  const text = extractTextCached(candidate);
+  return typeof text === "string"
+    ? {
+        role: "assistant",
+        content: [{ type: "text", text }],
+        timestamp: typeof candidate.timestamp === "number" ? candidate.timestamp : Date.now(),
+      }
+    : null;
+}
 
 function toTrimmedString(value: unknown): string | null {
   if (typeof value !== "string") {
@@ -501,8 +524,20 @@ export function handleAgentEvent(host: ToolStreamHost, payload?: AgentEventPaylo
   if (!entry) {
     // Commit any in-progress streaming text as a segment so it renders
     // above the tool card instead of below it.
-    if (host.chatStream && host.chatStream.trim().length > 0) {
-      host.chatStreamSegments = [...host.chatStreamSegments, { text: host.chatStream, ts: now }];
+    const streamMessage = streamAssistantMessageFromValue(host.chatStream);
+    const streamText =
+      typeof host.chatStream === "string"
+        ? host.chatStream
+        : (extractTextCached(streamMessage ?? host.chatStream) ?? "");
+    if ((typeof streamText === "string" && streamText.trim().length > 0) || streamMessage) {
+      host.chatStreamSegments = [
+        ...host.chatStreamSegments,
+        {
+          text: streamText,
+          ...(streamMessage ? { message: streamMessage } : {}),
+          ts: now,
+        },
+      ];
       host.chatStream = null;
       host.chatStreamStartedAt = null;
     }

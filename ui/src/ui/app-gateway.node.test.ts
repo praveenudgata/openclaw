@@ -95,9 +95,11 @@ vi.mock("./controllers/chat.ts", async (importOriginal) => {
 });
 
 type TestGatewayHost = Parameters<typeof connectGateway>[0] & {
+  updateComplete?: Promise<unknown>;
   chatSideResult: unknown;
   chatSideResultTerminalRuns: Set<string>;
-  chatStream: string | null;
+  chatStream: string | Record<string, unknown> | null;
+  chatStreamStartedAt: number | null;
   chatToolMessages: Record<string, unknown>[];
   toolStreamById: Map<string, unknown>;
   toolStreamOrder: string[];
@@ -304,6 +306,34 @@ describe("connectGateway", () => {
     connectGateway(host);
     expect(host.execApprovalQueue).toHaveLength(1);
     expect(host.execApprovalQueue[0]?.id).toBe("approval-1");
+  });
+
+  it("preserves active chat stream on reconnect hello instead of clearing it", () => {
+    const host = createHost();
+    host.tab = "chat";
+    host.updateComplete = Promise.resolve();
+
+    connectGateway(host);
+    const firstClient = gatewayClientInstances[0];
+    expect(firstClient).toBeDefined();
+    firstClient.emitHello();
+    loadChatHistoryMock.mockClear();
+
+    host.chatRunId = "run-active";
+    host.chatStream = "Working...";
+    host.chatStreamStartedAt = 123;
+    host.toolStreamOrder = ["tool-1"];
+
+    connectGateway(host);
+    const reconnectClient = gatewayClientInstances[1];
+    expect(reconnectClient).toBeDefined();
+    reconnectClient.emitHello();
+
+    expect(host.chatRunId).toBe("run-active");
+    expect(host.chatStream).toBe("Working...");
+    expect(host.chatStreamStartedAt).toBe(123);
+    expect(host.toolStreamOrder).toEqual(["tool-1"]);
+    expect(loadChatHistoryMock).not.toHaveBeenCalled();
   });
 
   it("maps generic fetch-failed auth errors to actionable token mismatch message", () => {
@@ -781,6 +811,76 @@ describe("connectGateway", () => {
       payload: { id: "plugin-approval-2", decision: "allow-once" },
     });
     expect(host.execApprovalQueue).toHaveLength(0);
+  });
+
+  it("does not reload chat history for a plain final chat event without tool output", () => {
+    const { host, client } = connectHostGateway();
+    host.chatRunId = "main-run-4";
+    loadChatHistoryMock.mockClear();
+
+    client.emitEvent({
+      event: "chat",
+      payload: {
+        runId: "main-run-4",
+        sessionKey: "main",
+        state: "final",
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: "Done" }],
+        },
+      },
+    });
+
+    expect(host.chatRunId).toBeNull();
+    expect(loadChatHistoryMock).not.toHaveBeenCalled();
+  });
+
+  it("replays deferred session.message reloads after final clears the active run", () => {
+    const { host, client } = connectHostGateway();
+    host.chatRunId = "main-run-5";
+    loadChatHistoryMock.mockClear();
+
+    client.emitEvent({
+      event: "session.message",
+      payload: {
+        sessionKey: "main",
+      },
+    });
+
+    expect(loadChatHistoryMock).not.toHaveBeenCalled();
+
+    client.emitEvent({
+      event: "chat",
+      payload: {
+        runId: "main-run-5",
+        sessionKey: "main",
+        state: "final",
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: "Done" }],
+        },
+      },
+    });
+
+    expect(host.chatRunId).toBeNull();
+    expect(loadChatHistoryMock).toHaveBeenCalledTimes(1);
+    expect(loadChatHistoryMock).toHaveBeenCalledWith(host);
+  });
+
+  it("does not reload history for session.message while streaming state is active without a run id", () => {
+    const { host, client } = connectHostGateway();
+    host.chatStream = { role: "assistant", content: [{ type: "thinking", thinking: "..." }] };
+    host.chatStreamStartedAt = 456;
+    loadChatHistoryMock.mockClear();
+
+    client.emitEvent({
+      event: "session.message",
+      payload: {
+        sessionKey: "main",
+      },
+    });
+
+    expect(loadChatHistoryMock).not.toHaveBeenCalled();
   });
 
   it("reloads chat history once after the final chat event when tool output was used", () => {

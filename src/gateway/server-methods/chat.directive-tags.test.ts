@@ -32,6 +32,7 @@ const mockState = vi.hoisted(() => ({
   lastDispatchCtx: undefined as MsgContext | undefined,
   lastDispatchImages: undefined as Array<{ mimeType: string; data: string }> | undefined,
   lastDispatchImageOrder: undefined as string[] | undefined,
+  lastDispatchOnReasoningStream: undefined as ((text: string, delta?: string) => void) | undefined,
   modelCatalog: null as ModelCatalogEntry[] | null,
   emittedTranscriptUpdates: [] as Array<{
     sessionFile: string;
@@ -107,6 +108,7 @@ vi.mock("../../auto-reply/dispatch.js", () => ({
       };
       replyOptions?: {
         onAgentRunStart?: (runId: string) => void;
+        onReasoningStream?: (text: string, delta?: string) => void;
         images?: Array<{ mimeType: string; data: string }>;
         imageOrder?: string[];
       };
@@ -114,6 +116,7 @@ vi.mock("../../auto-reply/dispatch.js", () => ({
       mockState.lastDispatchCtx = params.ctx;
       mockState.lastDispatchImages = params.replyOptions?.images;
       mockState.lastDispatchImageOrder = params.replyOptions?.imageOrder;
+      mockState.lastDispatchOnReasoningStream = params.replyOptions?.onReasoningStream;
       if (mockState.dispatchError) {
         throw mockState.dispatchError;
       }
@@ -409,6 +412,7 @@ describe("chat directive tag stripping for non-streaming final payloads", () => 
     mockState.lastDispatchCtx = undefined;
     mockState.lastDispatchImages = undefined;
     mockState.lastDispatchImageOrder = undefined;
+    mockState.lastDispatchOnReasoningStream = undefined;
     mockState.modelCatalog = null;
     mockState.emittedTranscriptUpdates = [];
     mockState.savedMediaResults = [];
@@ -1621,6 +1625,24 @@ describe("chat directive tag stripping for non-streaming final payloads", () => 
         timestamp: expect.any(Number),
       },
     });
+  });
+
+  it("passes onReasoningStream through chat.send replyOptions", async () => {
+    createTranscriptFixture("openclaw-chat-send-reasoning-stream-");
+    mockState.finalText = "ok";
+    const respond = vi.fn();
+    const context = createChatContext();
+
+    await runNonStreamingChatSend({
+      context,
+      respond,
+      idempotencyKey: "idem-user-transcript-reasoning-stream",
+      message: "hello from dashboard",
+      expectBroadcast: false,
+    });
+
+    expect(mockState.lastDispatchOnReasoningStream).toEqual(expect.any(Function));
+    expect(() => mockState.lastDispatchOnReasoningStream?.("Reasoning", "Reason")).not.toThrow();
   });
 
   it("adds persisted media paths to the user transcript update", async () => {

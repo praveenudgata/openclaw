@@ -109,6 +109,30 @@ describe("handleChatEvent", () => {
     expect(state.chatStream).toBe("Hello");
   });
 
+  it("preserves streaming assistant reasoning blocks on delta", () => {
+    const state = createState({
+      sessionKey: "main",
+      chatRunId: "run-1",
+      chatStream: "Hello",
+    });
+    const payload: ChatEventPayload = {
+      runId: "run-1",
+      sessionKey: "main",
+      state: "delta",
+      message: {
+        role: "assistant",
+        content: [
+          { type: "thinking", thinking: "Reasoning:\nCalculating" },
+          { type: "text", text: "5074" },
+        ],
+        timestamp: 101,
+      },
+    };
+
+    expect(handleChatEvent(state, payload)).toBe("delta");
+    expect(state.chatStream).toEqual(payload.message);
+  });
+
   it("appends final payload from another run without clearing active stream", () => {
     const state = createState({
       sessionKey: "main",
@@ -161,6 +185,70 @@ describe("handleChatEvent", () => {
     };
     expect(handleChatEvent(state, payload)).toBe("delta");
     expect(state.chatStream).toBe("Alpha");
+  });
+
+  it("preserves streaming thinking when a later delta only carries text", () => {
+    const state = createState({
+      sessionKey: "main",
+      chatRunId: "run-1",
+      chatStream: {
+        role: "assistant",
+        content: [{ type: "thinking", thinking: "Reasoning:\nCalculating" }],
+        timestamp: 100,
+      },
+    });
+    const payload: ChatEventPayload = {
+      runId: "run-1",
+      sessionKey: "main",
+      state: "delta",
+      message: {
+        role: "assistant",
+        content: [{ type: "text", text: "42" }],
+        timestamp: 101,
+      },
+    };
+
+    expect(handleChatEvent(state, payload)).toBe("delta");
+    expect(state.chatStream).toEqual({
+      role: "assistant",
+      content: [
+        { type: "thinking", thinking: "Reasoning:\nCalculating" },
+        { type: "text", text: "42" },
+      ],
+      timestamp: 100,
+    });
+  });
+
+  it("preserves streaming thinking when a later delta degrades to text-only fields", () => {
+    const state = createState({
+      sessionKey: "main",
+      chatRunId: "run-1",
+      chatStream: {
+        role: "assistant",
+        content: [{ type: "thinking", thinking: "Reasoning:\nCalculating" }],
+        timestamp: 100,
+      },
+    });
+    const payload: ChatEventPayload = {
+      runId: "run-1",
+      sessionKey: "main",
+      state: "delta",
+      message: {
+        role: "assistant",
+        text: "42",
+        timestamp: 101,
+      },
+    };
+
+    expect(handleChatEvent(state, payload)).toBe("delta");
+    expect(state.chatStream).toEqual({
+      role: "assistant",
+      content: [
+        { type: "thinking", thinking: "Reasoning:\nCalculating" },
+        { type: "text", text: "42" },
+      ],
+      timestamp: 100,
+    });
   });
 
   it("returns final for another run when payload has no message", () => {
@@ -237,6 +325,27 @@ describe("handleChatEvent", () => {
     };
     expect(handleChatEvent(state, payload)).toBe("final");
     expect(state.chatMessages).toEqual([]);
+  });
+
+  it("persists streamed reasoning message when final payload has no message", () => {
+    const streamedMessage = {
+      role: "assistant",
+      content: [{ type: "thinking", thinking: "Reasoning:\nCalculating" }],
+      timestamp: 100,
+    };
+    const state = createState({
+      sessionKey: "main",
+      chatRunId: "run-1",
+      chatStream: streamedMessage,
+      chatStreamStartedAt: 100,
+    });
+    const payload: ChatEventPayload = {
+      runId: "run-1",
+      sessionKey: "main",
+      state: "final",
+    };
+    expect(handleChatEvent(state, payload)).toBe("final");
+    expect(state.chatMessages).toEqual([streamedMessage]);
   });
 
   it("prefers final payload message over streamed text", () => {
@@ -621,6 +730,42 @@ describe("loadChatHistory", () => {
 
     expect(state.chatMessages).toEqual(messages);
   });
+
+  it("filters delivery-mirror background task progress messages from history but keeps terminal updates", async () => {
+    const messages = [
+      {
+        role: "assistant",
+        provider: "openclaw",
+        model: "delivery-mirror",
+        content: [{ type: "text", text: "Background task started: ACP background task." }],
+      },
+      {
+        role: "assistant",
+        provider: "openclaw",
+        model: "delivery-mirror",
+        content: [
+          { type: "text", text: "Background task update: ACP background task. No output for 60s." },
+        ],
+      },
+      {
+        role: "assistant",
+        provider: "openclaw",
+        model: "delivery-mirror",
+        content: [{ type: "text", text: "Background task done: ACP background task (run run-1234)." }],
+      },
+    ];
+    const mockClient = {
+      request: vi.fn().mockResolvedValue({ messages }),
+    };
+    const state = createState({
+      client: mockClient as unknown as ChatState["client"],
+      connected: true,
+    });
+
+    await loadChatHistory(state);
+
+    expect(state.chatMessages).toEqual([messages[2]]);
+  });
 });
 
 describe("sendChatMessage", () => {
@@ -821,5 +966,41 @@ describe("loadChatHistory", () => {
       { role: "assistant", content: [{ type: "text", text: "other history" }] },
     ]);
     expect(state.chatThinkingLevel).toBe("low");
+  });
+
+  it("ignores stale history responses once a new chat run starts", async () => {
+    const historyRequest = createDeferred<{ messages: Array<unknown>; thinkingLevel?: string }>();
+    const request = vi.fn((method: string) => {
+      if (method === "chat.history") {
+        return historyRequest.promise;
+      }
+      if (method === "chat.send") {
+        return Promise.resolve({ ok: true });
+      }
+      throw new Error(`Unexpected method: ${method}`);
+    });
+    const state = createState({
+      connected: true,
+      client: { request } as unknown as ChatState["client"],
+      chatMessages: [{ role: "assistant", content: [{ type: "text", text: "visible old" }] }],
+    });
+
+    const historyLoad = loadChatHistory(state);
+    await sendChatMessage(state, "my new message");
+
+    historyRequest.resolve({
+      messages: [{ role: "assistant", content: [{ type: "text", text: "stale history" }] }],
+      thinkingLevel: "low",
+    });
+    await historyLoad;
+
+    expect(state.chatLoading).toBe(false);
+    expect(state.chatRunId).not.toBeNull();
+    expect(state.chatStreamStartedAt).not.toBeNull();
+    expect(state.chatMessages).toEqual([
+      { role: "assistant", content: [{ type: "text", text: "visible old" }] },
+      { role: "user", content: [{ type: "text", text: "my new message" }], timestamp: expect.any(Number) },
+    ]);
+    expect(state.chatThinkingLevel).toBeNull();
   });
 });

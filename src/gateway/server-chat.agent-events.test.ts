@@ -200,6 +200,58 @@ describe("agent event handler", () => {
     nowSpy?.mockRestore();
   });
 
+  it("emits reasoning-only delta and reasoning-plus-text final payloads for chat runs", () => {
+    let now = 3_000;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+    const { broadcast, nodeSendToSession, chatRunState, handler } = createHarness();
+    chatRunState.registry.add("run-thinking", {
+      sessionKey: "session-thinking",
+      clientRunId: "client-thinking",
+    });
+
+    handler({
+      runId: "run-thinking",
+      seq: 1,
+      stream: "thinking",
+      ts: Date.now(),
+      data: { text: "Reasoning: Calculating" },
+    });
+
+    now = 3_200;
+    handler({
+      runId: "run-thinking",
+      seq: 2,
+      stream: "assistant",
+      ts: Date.now(),
+      data: { text: "5074" },
+    });
+
+    emitLifecycleEnd(handler, "run-thinking", 3);
+
+    const chatCalls = chatBroadcastCalls(broadcast);
+    expect(chatCalls).toHaveLength(3);
+    const firstPayload = chatCalls[0]?.[1] as {
+      state?: string;
+      message?: { content?: Array<{ type?: string; thinking?: string; text?: string }> };
+    };
+    const finalPayload = chatCalls[2]?.[1] as {
+      state?: string;
+      message?: { content?: Array<{ type?: string; thinking?: string; text?: string }> };
+    };
+
+    expect(firstPayload.state).toBe("delta");
+    expect(firstPayload.message?.content).toEqual([
+      { type: "thinking", thinking: "Reasoning: Calculating" },
+    ]);
+    expect(finalPayload.state).toBe("final");
+    expect(finalPayload.message?.content).toEqual([
+      { type: "thinking", thinking: "Reasoning: Calculating" },
+      { type: "text", text: "5074" },
+    ]);
+    expect(sessionChatCalls(nodeSendToSession)).toHaveLength(3);
+    nowSpy.mockRestore();
+  });
+
   it("strips inline directives from assistant chat events", () => {
     const { broadcast, nodeSendToSession, nowSpy } = emitRun1AssistantText(
       createHarness({ now: 1_000 }),

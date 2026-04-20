@@ -16,7 +16,6 @@ import {
   setLastActiveSessionKey,
 } from "./app-settings.ts";
 import { handleAgentEvent, resetToolStream, type AgentEventPayload } from "./app-tool-stream.ts";
-import { shouldReloadHistoryForFinalEvent } from "./chat-event-reload.ts";
 import { parseChatSideResult, type ChatSideResult } from "./chat/side-result.ts";
 import { formatConnectError } from "./connect-error.ts";
 import { loadAgents, type AgentsState } from "./controllers/agents.ts";
@@ -101,6 +100,57 @@ type GatewayHost = {
 type GatewayHostWithDeferredSessionMessageReload = GatewayHost & {
   pendingSessionMessageReloadSessionKey?: string | null;
 };
+
+type GatewayHostWithStreamingState = GatewayHost & {
+  chatStream?: unknown;
+  chatStreamStartedAt?: number | null;
+  chatStreamSegments?: Array<unknown>;
+  toolStreamOrder?: Array<unknown>;
+};
+
+function hasActiveStreamingState(host: GatewayHostWithStreamingState) {
+  return (
+    host.chatRunId !== null ||
+    host.chatStream !== null ||
+    (Array.isArray(host.chatStreamSegments) && host.chatStreamSegments.length > 0) ||
+    (Array.isArray(host.toolStreamOrder) && host.toolStreamOrder.length > 0)
+  );
+}
+
+function extractGatewayMessageText(message: unknown): string | null {
+  if (!message || typeof message !== "object") {
+    return null;
+  }
+  const entry = message as { text?: unknown; content?: unknown };
+  if (typeof entry.text === "string" && entry.text.trim()) {
+    return entry.text;
+  }
+  if (!Array.isArray(entry.content)) {
+    return null;
+  }
+  const parts = entry.content
+    .map((item) => {
+      if (!item || typeof item !== "object") {
+        return "";
+      }
+      const record = item as { type?: unknown; text?: unknown };
+      return record.type === "text" && typeof record.text === "string" ? record.text : "";
+    })
+    .filter((part) => part.trim().length > 0);
+  return parts.length > 0 ? parts.join("\n") : null;
+}
+
+function isBackgroundTaskProgressSessionMessage(message: unknown): boolean {
+  if (!message || typeof message !== "object") {
+    return false;
+  }
+  const entry = message as { role?: unknown; provider?: unknown; model?: unknown };
+  if (entry.role !== "assistant" || entry.provider !== "openclaw" || entry.model !== "delivery-mirror") {
+    return false;
+  }
+  const text = extractGatewayMessageText(message)?.trim();
+  return Boolean(text && (text.startsWith("Background task started:") || text.startsWith("Background task update:")));
+}
 
 type SessionDefaultsSnapshot = {
   defaultAgentId?: string;
@@ -267,19 +317,23 @@ export function connectGateway(host: GatewayHost, options?: ConnectGatewayOption
       if (host.client !== client) {
         return;
       }
+      const streamingHost = host as GatewayHostWithStreamingState;
+      const preserveActiveStream = hasActiveStreamingState(streamingHost);
       shutdownHost.pendingShutdownMessage = null;
       host.connected = true;
       host.lastError = null;
       host.lastErrorCode = null;
       host.hello = hello;
       applySnapshot(host, hello);
-      // Reset orphaned chat run state from before disconnect.
-      // Any in-flight run's final event was lost during the disconnect window.
-      host.chatRunId = null;
-      (host as unknown as { chatStream: string | null }).chatStream = null;
-      (host as unknown as { chatStreamStartedAt: number | null }).chatStreamStartedAt = null;
-      (host as GatewayHostWithSideResults).chatSideResultTerminalRuns?.clear();
-      resetToolStream(host as unknown as Parameters<typeof resetToolStream>[0]);
+      if (!preserveActiveStream) {
+        // Reset orphaned chat run state from before disconnect.
+        // Any in-flight run's final event was lost during the disconnect window.
+        host.chatRunId = null;
+        streamingHost.chatStream = null;
+        streamingHost.chatStreamStartedAt = null;
+        (host as GatewayHostWithSideResults).chatSideResultTerminalRuns?.clear();
+        resetToolStream(host as unknown as Parameters<typeof resetToolStream>[0]);
+      }
       if (shutdownHost.resumeChatQueueAfterReconnect) {
         // The interrupted run will never emit its terminal event now that the
         // old client is gone, so resume any deferred commands after hello.
@@ -294,7 +348,9 @@ export function connectGateway(host: GatewayHost, options?: ConnectGatewayOption
       void loadHealthState(host as unknown as HealthState);
       void loadNodes(host as unknown as NodesState, { quiet: true });
       void loadDevices(host as unknown as DevicesState, { quiet: true });
-      void refreshActiveTab(host as unknown as Parameters<typeof refreshActiveTab>[0]);
+      if (!(preserveActiveStream && host.tab === "chat")) {
+        void refreshActiveTab(host as unknown as Parameters<typeof refreshActiveTab>[0]);
+      }
     },
     onClose: ({ code, reason, error }) => {
       if (host.client !== client) {
@@ -425,14 +481,10 @@ function handleChatGatewayEvent(host: GatewayHost, payload: ChatEventPayload | u
     deferredSessionKey === payloadSessionKey &&
     isTerminalChatState(state) &&
     payloadSessionKey === host.sessionKey &&
-    !host.chatRunId,
+    !hasActiveStreamingState(host as GatewayHostWithStreamingState),
   );
   if (deferredSessionKey && payloadSessionKey && deferredSessionKey === payloadSessionKey) {
     deferredReloadHost.pendingSessionMessageReloadSessionKey = null;
-  }
-  if (state === "final" && !historyReloaded && shouldReloadHistoryForFinalEvent(payload)) {
-    void loadChatHistory(host as unknown as ChatState);
-    return;
   }
   if (shouldReplayDeferredSessionMessageReload && !historyReloaded) {
     void loadChatHistory(host as unknown as ChatState);
@@ -441,19 +493,22 @@ function handleChatGatewayEvent(host: GatewayHost, payload: ChatEventPayload | u
 
 function handleSessionMessageGatewayEvent(
   host: GatewayHost,
-  payload: { sessionKey?: string } | undefined,
+  payload: { sessionKey?: string; message?: unknown } | undefined,
 ) {
   const deferredReloadHost = host as GatewayHostWithDeferredSessionMessageReload;
   const sessionKey = payload?.sessionKey?.trim();
   if (!sessionKey || sessionKey !== host.sessionKey) {
     return;
   }
-  // Skip history reload while a chat run is active. The chat event handler
-  // manages streaming state and appends the final assistant message. Reloading
-  // history mid-run races with the optimistic user-message update and resets
-  // chatStream, which delays the user message card from appearing until the
-  // first LLM delta arrives.
-  if (host.chatRunId) {
+  if (isBackgroundTaskProgressSessionMessage(payload?.message)) {
+    return;
+  }
+  // Skip history reload while any live chat streaming state is active. The
+  // chat event handler manages streaming state and appends the final assistant
+  // message. Reloading history before the stream is fully settled can replace
+  // optimistic user messages or active reasoning/tool stream UI with a stale
+  // transcript snapshot.
+  if (hasActiveStreamingState(host as GatewayHostWithStreamingState)) {
     deferredReloadHost.pendingSessionMessageReloadSessionKey = sessionKey;
     return;
   }
@@ -498,7 +553,10 @@ function handleGatewayEventUnsafe(host: GatewayHost, evt: GatewayEventFrame) {
   }
 
   if (evt.event === "session.message") {
-    handleSessionMessageGatewayEvent(host, evt.payload as { sessionKey?: string } | undefined);
+    handleSessionMessageGatewayEvent(
+      host,
+      evt.payload as { sessionKey?: string; message?: unknown } | undefined,
+    );
     return;
   }
 
