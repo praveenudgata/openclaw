@@ -101,6 +101,10 @@ function createHost() {
     serverVersion: null,
     sessionKey: "main",
     chatRunId: null,
+    chatStream: null,
+    chatStreamStartedAt: null,
+    chatStreamSegments: [],
+    toolStreamOrder: [],
     refreshSessionsAfterChat: new Set<string>(),
     execApprovalQueue: [],
     execApprovalError: null,
@@ -147,6 +151,23 @@ describe("handleGatewayEvent session.message", () => {
     const host = createHost();
     host.sessionKey = "agent:qa:main";
     host.chatRunId = "run-123";
+
+    handleGatewayEvent(host, {
+      type: "event",
+      event: "session.message",
+      payload: { sessionKey: "agent:qa:main" },
+      seq: 1,
+    });
+
+    expect(loadChatHistoryMock).not.toHaveBeenCalled();
+  });
+
+  it("skips history reload while streaming state is still active without a run id", () => {
+    loadChatHistoryMock.mockReset();
+    const host = createHost();
+    host.sessionKey = "agent:qa:main";
+    host.chatStream = { role: "assistant", content: [{ type: "thinking", thinking: "..." }] };
+    host.chatStreamStartedAt = 123;
 
     handleGatewayEvent(host, {
       type: "event",

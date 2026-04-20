@@ -865,6 +865,22 @@ describe("connectGateway", () => {
     expect(loadChatHistoryMock).toHaveBeenCalledWith(host);
   });
 
+  it("does not reload history for session.message while streaming state is active without a run id", () => {
+    const { host, client } = connectHostGateway();
+    host.chatStream = { role: "assistant", content: [{ type: "thinking", thinking: "..." }] };
+    host.chatStreamStartedAt = 456;
+    loadChatHistoryMock.mockClear();
+
+    client.emitEvent({
+      event: "session.message",
+      payload: {
+        sessionKey: "main",
+      },
+    });
+
+    expect(loadChatHistoryMock).not.toHaveBeenCalled();
+  });
+
   it("reloads chat history once after the final chat event when tool output was used", () => {
     const { client } = connectHostGateway();
     emitToolResultEvent(client);

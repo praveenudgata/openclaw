@@ -446,7 +446,7 @@ function handleChatGatewayEvent(host: GatewayHost, payload: ChatEventPayload | u
     deferredSessionKey === payloadSessionKey &&
     isTerminalChatState(state) &&
     payloadSessionKey === host.sessionKey &&
-    !host.chatRunId,
+    !hasActiveStreamingState(host as GatewayHostWithStreamingState),
   );
   if (deferredSessionKey && payloadSessionKey && deferredSessionKey === payloadSessionKey) {
     deferredReloadHost.pendingSessionMessageReloadSessionKey = null;
@@ -465,12 +465,12 @@ function handleSessionMessageGatewayEvent(
   if (!sessionKey || sessionKey !== host.sessionKey) {
     return;
   }
-  // Skip history reload while a chat run is active. The chat event handler
-  // manages streaming state and appends the final assistant message. Reloading
-  // history mid-run races with the optimistic user-message update and resets
-  // chatStream, which delays the user message card from appearing until the
-  // first LLM delta arrives.
-  if (host.chatRunId) {
+  // Skip history reload while any live chat streaming state is active. The
+  // chat event handler manages streaming state and appends the final assistant
+  // message. Reloading history before the stream is fully settled can replace
+  // optimistic user messages or active reasoning/tool stream UI with a stale
+  // transcript snapshot.
+  if (hasActiveStreamingState(host as GatewayHostWithStreamingState)) {
     deferredReloadHost.pendingSessionMessageReloadSessionKey = sessionKey;
     return;
   }
