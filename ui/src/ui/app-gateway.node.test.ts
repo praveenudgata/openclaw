@@ -306,6 +306,34 @@ describe("connectGateway", () => {
     expect(host.execApprovalQueue[0]?.id).toBe("approval-1");
   });
 
+  it("preserves active chat stream on reconnect hello instead of clearing it", () => {
+    const host = createHost();
+    host.tab = "chat";
+    host.updateComplete = Promise.resolve();
+
+    connectGateway(host);
+    const firstClient = gatewayClientInstances[0];
+    expect(firstClient).toBeDefined();
+    firstClient.emitHello();
+    loadChatHistoryMock.mockClear();
+
+    host.chatRunId = "run-active";
+    host.chatStream = "Working...";
+    host.chatStreamStartedAt = 123;
+    host.toolStreamOrder = ["tool-1"];
+
+    connectGateway(host);
+    const reconnectClient = gatewayClientInstances[1];
+    expect(reconnectClient).toBeDefined();
+    reconnectClient.emitHello();
+
+    expect(host.chatRunId).toBe("run-active");
+    expect(host.chatStream).toBe("Working...");
+    expect(host.chatStreamStartedAt).toBe(123);
+    expect(host.toolStreamOrder).toEqual(["tool-1"]);
+    expect(loadChatHistoryMock).not.toHaveBeenCalled();
+  });
+
   it("maps generic fetch-failed auth errors to actionable token mismatch message", () => {
     const host = createHost();
 

@@ -101,6 +101,22 @@ type GatewayHostWithDeferredSessionMessageReload = GatewayHost & {
   pendingSessionMessageReloadSessionKey?: string | null;
 };
 
+type GatewayHostWithStreamingState = GatewayHost & {
+  chatStream?: unknown;
+  chatStreamStartedAt?: number | null;
+  chatStreamSegments?: Array<unknown>;
+  toolStreamOrder?: Array<unknown>;
+};
+
+function hasActiveStreamingState(host: GatewayHostWithStreamingState) {
+  return (
+    host.chatRunId !== null ||
+    host.chatStream !== null ||
+    (Array.isArray(host.chatStreamSegments) && host.chatStreamSegments.length > 0) ||
+    (Array.isArray(host.toolStreamOrder) && host.toolStreamOrder.length > 0)
+  );
+}
+
 type SessionDefaultsSnapshot = {
   defaultAgentId?: string;
   mainKey?: string;
@@ -266,19 +282,23 @@ export function connectGateway(host: GatewayHost, options?: ConnectGatewayOption
       if (host.client !== client) {
         return;
       }
+      const streamingHost = host as GatewayHostWithStreamingState;
+      const preserveActiveStream = hasActiveStreamingState(streamingHost);
       shutdownHost.pendingShutdownMessage = null;
       host.connected = true;
       host.lastError = null;
       host.lastErrorCode = null;
       host.hello = hello;
       applySnapshot(host, hello);
-      // Reset orphaned chat run state from before disconnect.
-      // Any in-flight run's final event was lost during the disconnect window.
-      host.chatRunId = null;
-      (host as unknown as { chatStream: string | null }).chatStream = null;
-      (host as unknown as { chatStreamStartedAt: number | null }).chatStreamStartedAt = null;
-      (host as GatewayHostWithSideResults).chatSideResultTerminalRuns?.clear();
-      resetToolStream(host as unknown as Parameters<typeof resetToolStream>[0]);
+      if (!preserveActiveStream) {
+        // Reset orphaned chat run state from before disconnect.
+        // Any in-flight run's final event was lost during the disconnect window.
+        host.chatRunId = null;
+        streamingHost.chatStream = null;
+        streamingHost.chatStreamStartedAt = null;
+        (host as GatewayHostWithSideResults).chatSideResultTerminalRuns?.clear();
+        resetToolStream(host as unknown as Parameters<typeof resetToolStream>[0]);
+      }
       if (shutdownHost.resumeChatQueueAfterReconnect) {
         // The interrupted run will never emit its terminal event now that the
         // old client is gone, so resume any deferred commands after hello.
@@ -293,7 +313,9 @@ export function connectGateway(host: GatewayHost, options?: ConnectGatewayOption
       void loadHealthState(host as unknown as HealthState);
       void loadNodes(host as unknown as NodesState, { quiet: true });
       void loadDevices(host as unknown as DevicesState, { quiet: true });
-      void refreshActiveTab(host as unknown as Parameters<typeof refreshActiveTab>[0]);
+      if (!(preserveActiveStream && host.tab === "chat")) {
+        void refreshActiveTab(host as unknown as Parameters<typeof refreshActiveTab>[0]);
+      }
     },
     onClose: ({ code, reason, error }) => {
       if (host.client !== client) {
