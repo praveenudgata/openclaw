@@ -117,6 +117,41 @@ function hasActiveStreamingState(host: GatewayHostWithStreamingState) {
   );
 }
 
+function extractGatewayMessageText(message: unknown): string | null {
+  if (!message || typeof message !== "object") {
+    return null;
+  }
+  const entry = message as { text?: unknown; content?: unknown };
+  if (typeof entry.text === "string" && entry.text.trim()) {
+    return entry.text;
+  }
+  if (!Array.isArray(entry.content)) {
+    return null;
+  }
+  const parts = entry.content
+    .map((item) => {
+      if (!item || typeof item !== "object") {
+        return "";
+      }
+      const record = item as { type?: unknown; text?: unknown };
+      return record.type === "text" && typeof record.text === "string" ? record.text : "";
+    })
+    .filter((part) => part.trim().length > 0);
+  return parts.length > 0 ? parts.join("\n") : null;
+}
+
+function isBackgroundTaskProgressSessionMessage(message: unknown): boolean {
+  if (!message || typeof message !== "object") {
+    return false;
+  }
+  const entry = message as { role?: unknown; provider?: unknown; model?: unknown };
+  if (entry.role !== "assistant" || entry.provider !== "openclaw" || entry.model !== "delivery-mirror") {
+    return false;
+  }
+  const text = extractGatewayMessageText(message)?.trim();
+  return Boolean(text && (text.startsWith("Background task started:") || text.startsWith("Background task update:")));
+}
+
 type SessionDefaultsSnapshot = {
   defaultAgentId?: string;
   mainKey?: string;
@@ -458,11 +493,14 @@ function handleChatGatewayEvent(host: GatewayHost, payload: ChatEventPayload | u
 
 function handleSessionMessageGatewayEvent(
   host: GatewayHost,
-  payload: { sessionKey?: string } | undefined,
+  payload: { sessionKey?: string; message?: unknown } | undefined,
 ) {
   const deferredReloadHost = host as GatewayHostWithDeferredSessionMessageReload;
   const sessionKey = payload?.sessionKey?.trim();
   if (!sessionKey || sessionKey !== host.sessionKey) {
+    return;
+  }
+  if (isBackgroundTaskProgressSessionMessage(payload?.message)) {
     return;
   }
   // Skip history reload while any live chat streaming state is active. The
@@ -515,7 +553,10 @@ function handleGatewayEventUnsafe(host: GatewayHost, evt: GatewayEventFrame) {
   }
 
   if (evt.event === "session.message") {
-    handleSessionMessageGatewayEvent(host, evt.payload as { sessionKey?: string } | undefined);
+    handleSessionMessageGatewayEvent(
+      host,
+      evt.payload as { sessionKey?: string; message?: unknown } | undefined,
+    );
     return;
   }
 

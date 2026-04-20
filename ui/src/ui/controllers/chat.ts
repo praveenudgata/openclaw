@@ -90,8 +90,41 @@ function isSyntheticTranscriptRepairToolResult(message: unknown): boolean {
   return typeof text === "string" && text.trim() === SYNTHETIC_TRANSCRIPT_REPAIR_RESULT;
 }
 
+function isBackgroundTaskProgressText(text: string): boolean {
+  const trimmed = text.trim();
+  return (
+    trimmed.startsWith("Background task started:") ||
+    trimmed.startsWith("Background task update:")
+  );
+}
+
+function isBackgroundTaskProgressMirror(message: unknown): boolean {
+  if (!message || typeof message !== "object") {
+    return false;
+  }
+  const entry = message as Record<string, unknown>;
+  const role = normalizeLowercaseStringOrEmpty(entry.role);
+  if (role !== "assistant") {
+    return false;
+  }
+  const provider = normalizeLowercaseStringOrEmpty(entry.provider);
+  const model = normalizeLowercaseStringOrEmpty(entry.model);
+  if (provider !== "openclaw" || model !== "delivery-mirror") {
+    return false;
+  }
+  if (typeof entry.text === "string") {
+    return isBackgroundTaskProgressText(entry.text);
+  }
+  const text = extractText(message);
+  return typeof text === "string" && isBackgroundTaskProgressText(text);
+}
+
 function shouldHideHistoryMessage(message: unknown): boolean {
-  return isAssistantSilentReply(message) || isSyntheticTranscriptRepairToolResult(message);
+  return (
+    isAssistantSilentReply(message) ||
+    isSyntheticTranscriptRepairToolResult(message) ||
+    isBackgroundTaskProgressMirror(message)
+  );
 }
 
 function isRetryableStartupUnavailable(err: unknown, method: string): err is GatewayRequestError {

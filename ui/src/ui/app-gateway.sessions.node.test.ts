@@ -200,6 +200,29 @@ describe("handleGatewayEvent session.message", () => {
 
     expect(loadChatHistoryMock).not.toHaveBeenCalled();
   });
+
+  it("ignores delivery-mirror background task progress transcript updates", () => {
+    loadChatHistoryMock.mockReset();
+    const host = createHost();
+    host.sessionKey = "agent:qa:main";
+
+    handleGatewayEvent(host, {
+      type: "event",
+      event: "session.message",
+      payload: {
+        sessionKey: "agent:qa:main",
+        message: {
+          role: "assistant",
+          provider: "openclaw",
+          model: "delivery-mirror",
+          content: [{ type: "text", text: "Background task update: ACP background task. Started." }],
+        },
+      },
+      seq: 1,
+    });
+
+    expect(loadChatHistoryMock).not.toHaveBeenCalled();
+  });
 });
 
 describe("addExecApproval", () => {
