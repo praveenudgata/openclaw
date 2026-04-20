@@ -103,7 +103,11 @@ export const fullSuiteVitestShards = [
     projects: [
       "test/vitest/vitest.extension-acpx.config.ts",
       "test/vitest/vitest.extension-bluebubbles.config.ts",
-      "test/vitest/vitest.extension-channels.config.ts",
+      // Split the heaviest channel-extension lane so local full-suite workers
+      // do not retain every transformed Discord/Slack/Signal/iMessage/LINE
+      // module in one long-lived process.
+      "test/vitest/vitest.extension-channels-discord-slack.config.ts",
+      "test/vitest/vitest.extension-channels-signal-imessage-line.config.ts",
       "test/vitest/vitest.extension-diffs.config.ts",
       "test/vitest/vitest.extension-feishu.config.ts",
       "test/vitest/vitest.extension-irc.config.ts",

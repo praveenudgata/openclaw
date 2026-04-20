@@ -30,6 +30,20 @@ export const channelTestInclude = channelTestRoots.map((root) => `${root}/**/*.t
 export const extensionChannelTestInclude = extensionChannelTestRoots.map(
   (root) => `${root}/**/*.test.ts`,
 );
+export const extensionChannelDiscordSlackTestRoots = extensionChannelTestRoots.filter(
+  (root) => root === bundledPluginRoot("discord") || root === bundledPluginRoot("slack"),
+);
+export const extensionChannelDiscordSlackTestInclude = extensionChannelDiscordSlackTestRoots.map(
+  (root) => `${root}/**/*.test.ts`,
+);
+export const extensionChannelSignalImessageLineTestRoots = extensionChannelTestRoots.filter(
+  (root) =>
+    root === bundledPluginRoot("signal") ||
+    root === bundledPluginRoot("imessage") ||
+    root === bundledPluginRoot("line"),
+);
+export const extensionChannelSignalImessageLineTestInclude =
+  extensionChannelSignalImessageLineTestRoots.map((root) => `${root}/**/*.test.ts`);
 export const coreChannelTestInclude = coreChannelTestRoots.map((root) => `${root}/**/*.test.ts`);
 export const channelTestExclude = channelTestRoots.map((root) => `${root}/**`);
 
