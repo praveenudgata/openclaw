@@ -17,6 +17,7 @@ import { noteClaudeCliHealth } from "../commands/doctor-claude-cli.js";
 import { doctorShellCompletion } from "../commands/doctor-completion.js";
 import { maybeRepairLegacyCronStore } from "../commands/doctor-cron.js";
 import { noteDevicePairingHealth } from "../commands/doctor-device-pairing.js";
+import { resolveGatewayAuthTokenForService } from "../commands/doctor-gateway-auth-token.js";
 import { maybeRepairGatewayDaemon } from "../commands/doctor-gateway-daemon-flow.js";
 import { checkGatewayHealth, probeGatewayMemoryStatus } from "../commands/doctor-gateway-health.js";
 import {
@@ -161,8 +162,14 @@ async function runGatewayAuthHealth(ctx: DoctorHealthFlowContext): Promise<void>
     value: ctx.cfg.gateway?.auth?.token,
     defaults: ctx.cfg.secrets?.defaults,
   }).ref;
+  const gatewayTokenResolution = gatewayTokenRef
+    ? await resolveGatewayAuthTokenForService(ctx.cfg, process.env)
+    : {};
   const auth = resolveGatewayAuth({
     authConfig: ctx.cfg.gateway?.auth,
+    ...(gatewayTokenResolution.token
+      ? { authOverride: { token: gatewayTokenResolution.token } }
+      : {}),
     tailscaleMode: ctx.cfg.gateway?.tailscale?.mode ?? "off",
   });
   const needsToken = auth.mode !== "password" && (auth.mode !== "token" || !auth.token);
@@ -172,7 +179,8 @@ async function runGatewayAuthHealth(ctx: DoctorHealthFlowContext): Promise<void>
   if (gatewayTokenRef) {
     note(
       [
-        "Gateway token is managed via SecretRef and is currently unavailable.",
+        gatewayTokenResolution.unavailableReason ??
+          "Gateway token is managed via SecretRef and is currently unavailable.",
         "Doctor will not overwrite gateway.auth.token with a plaintext value.",
         "Resolve/rotate the external secret source, then rerun doctor.",
       ].join("\n"),
