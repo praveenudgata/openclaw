@@ -3,6 +3,7 @@ import { emitAgentEvent } from "../infra/agent-events.js";
 import { getGlobalHookRunner } from "../plugins/hook-runner-global.js";
 import type { EmbeddedPiSubscribeContext } from "./pi-embedded-subscribe.handlers.types.js";
 import { makeZeroUsageSnapshot } from "./usage.js";
+import { resolveHookMessageProvider } from "../utils/hook-message-provider.js";
 
 export function handleAutoCompactionStart(ctx: EmbeddedPiSubscribeContext) {
   ctx.state.compactionInFlight = true;
@@ -31,6 +32,10 @@ export function handleAutoCompactionStart(ctx: EmbeddedPiSubscribeContext) {
         },
         {
           sessionKey: ctx.params.sessionKey,
+          messageProvider: resolveHookMessageProvider({
+            sessionKey: ctx.params.sessionKey,
+            provider: ctx.params.messageProvider,
+          }),
         },
       )
       .catch((err) => {
@@ -95,7 +100,13 @@ export function handleAutoCompactionEnd(
             compactedCount: ctx.getCompactionCount(),
             sessionFile: ctx.params.session.sessionFile,
           },
-          { sessionKey: ctx.params.sessionKey },
+          {
+            sessionKey: ctx.params.sessionKey,
+            messageProvider: resolveHookMessageProvider({
+              sessionKey: ctx.params.sessionKey,
+              provider: ctx.params.messageProvider,
+            }),
+          },
         )
         .catch((err) => {
           ctx.log.warn(`after_compaction hook failed: ${String(err)}`);
