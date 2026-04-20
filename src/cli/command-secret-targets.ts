@@ -1,3 +1,4 @@
+import { listReadOnlyChannelPluginsForConfig } from "../channels/plugins/read-only.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { normalizeOptionalAccountId } from "../routing/session-key.js";
 import {
@@ -71,6 +72,24 @@ let cachedChannelSecretTargetIds: string[] | undefined;
 function getChannelSecretTargetIds(): string[] {
   cachedChannelSecretTargetIds ??= idsByPrefix(["channels."]);
   return cachedChannelSecretTargetIds;
+}
+
+function getConfiguredChannelSecretTargetIds(
+  config: OpenClawConfig,
+  env: NodeJS.ProcessEnv = process.env,
+): string[] {
+  const targetIds = new Set<string>();
+  for (const plugin of listReadOnlyChannelPluginsForConfig(config, {
+    env,
+    includePersistedAuthState: false,
+  })) {
+    for (const entry of plugin.secrets?.secretTargetRegistryEntries ?? []) {
+      if (entry.id.startsWith(`channels.${plugin.id}.`)) {
+        targetIds.add(entry.id);
+      }
+    }
+  }
+  return [...targetIds].toSorted((left, right) => left.localeCompare(right));
 }
 
 function buildCommandSecretTargets(): CommandSecretTargets {
@@ -155,6 +174,13 @@ export function getChannelsCommandSecretTargetIds(): Set<string> {
   return toTargetIdSet(getCommandSecretTargets().channels);
 }
 
+export function getConfiguredChannelsCommandSecretTargetIds(
+  config: OpenClawConfig,
+  env?: NodeJS.ProcessEnv,
+): Set<string> {
+  return toTargetIdSet(getConfiguredChannelSecretTargetIds(config, env));
+}
+
 export function getModelsCommandSecretTargetIds(): Set<string> {
   return toTargetIdSet(STATIC_MODEL_TARGET_IDS);
 }
@@ -168,8 +194,14 @@ export function getAgentRuntimeCommandSecretTargetIds(params?: {
   return toTargetIdSet(getCommandSecretTargets().agentRuntime);
 }
 
-export function getStatusCommandSecretTargetIds(): Set<string> {
-  return toTargetIdSet(getCommandSecretTargets().status);
+export function getStatusCommandSecretTargetIds(
+  config?: OpenClawConfig,
+  env?: NodeJS.ProcessEnv,
+): Set<string> {
+  const channelTargetIds = config
+    ? getConfiguredChannelSecretTargetIds(config, env)
+    : getChannelSecretTargetIds();
+  return toTargetIdSet([...STATIC_STATUS_TARGET_IDS, ...channelTargetIds]);
 }
 
 export function getSecurityAuditCommandSecretTargetIds(): Set<string> {

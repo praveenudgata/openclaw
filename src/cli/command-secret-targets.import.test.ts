@@ -27,4 +27,51 @@ describe("command secret targets module import", () => {
     expect(() => mod.getChannelsCommandSecretTargetIds()).toThrow("registry touched too early");
     expect(listSecretTargetRegistryEntries).toHaveBeenCalledTimes(1);
   });
+
+  it("can resolve configured-channel status targets without the full registry", async () => {
+    const listSecretTargetRegistryEntries = vi.fn(() => {
+      throw new Error("registry touched too early");
+    });
+    const listReadOnlyChannelPluginsForConfig = vi.fn(() => [
+      {
+        id: "telegram",
+        secrets: {
+          secretTargetRegistryEntries: [
+            {
+              id: "channels.telegram.botToken",
+              targetType: "channels.telegram.botToken",
+              configFile: "openclaw.json",
+              pathPattern: "channels.telegram.botToken",
+              secretShape: "secret_input",
+              expectedResolvedValue: "string",
+              includeInPlan: true,
+              includeInConfigure: true,
+              includeInAudit: true,
+            },
+          ],
+        },
+      },
+    ]);
+
+    vi.doMock("../secrets/target-registry.js", () => ({
+      discoverConfigSecretTargetsByIds: vi.fn(() => []),
+      listSecretTargetRegistryEntries,
+    }));
+    vi.doMock("../channels/plugins/read-only.js", () => ({
+      listReadOnlyChannelPluginsForConfig,
+    }));
+
+    const mod = await import("./command-secret-targets.js");
+    const targets = mod.getStatusCommandSecretTargetIds({
+      channels: { telegram: { botToken: "123456:ABCDEF" } },
+    });
+
+    expect(targets.has("channels.telegram.botToken")).toBe(true);
+    expect(targets.has("agents.defaults.memorySearch.remote.apiKey")).toBe(true);
+    expect(listReadOnlyChannelPluginsForConfig).toHaveBeenCalledWith(
+      expect.any(Object),
+      expect.objectContaining({ includePersistedAuthState: false }),
+    );
+    expect(listSecretTargetRegistryEntries).not.toHaveBeenCalled();
+  });
 });
