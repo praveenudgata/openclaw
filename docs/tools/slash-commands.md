@@ -95,6 +95,7 @@ Built-in commands available today:
 - `/session idle <duration|off>` and `/session max-age <duration|off>` manage thread-binding expiry.
 - `/think <off|minimal|low|medium|high|xhigh>` sets the thinking level. Aliases: `/thinking`, `/t`.
 - `/verbose on|off|full` toggles verbose output. Alias: `/v`.
+- `/emotions on|off|full` toggles personality-mode emotion tags.
 - `/trace on|off` toggles plugin trace output for the current session.
 - `/fast [status|on|off]` shows or sets fast mode.
 - `/reasoning [on|off|stream]` toggles reasoning visibility. Alias: `/reason`.
