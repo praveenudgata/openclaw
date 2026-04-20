@@ -1,3 +1,5 @@
+import type { SecretInput } from "./types.secrets.ts";
+
 export type TtsProvider = string;
 
 export type TtsMode = "final" | "all";
@@ -40,6 +42,60 @@ export type TtsConfig = {
   modelOverrides?: TtsModelOverrideConfig;
   /** Provider-specific TTS settings keyed by speech provider id. */
   providers?: TtsProviderConfigMap;
+  /** ElevenLabs configuration. */
+  elevenlabs?: {
+    apiKey?: SecretInput;
+    baseUrl?: string;
+    voiceId?: string;
+    modelId?: string;
+    seed?: number;
+    applyTextNormalization?: "auto" | "on" | "off";
+    languageCode?: string;
+    voiceSettings?: {
+      stability?: number;
+      similarityBoost?: number;
+      style?: number;
+      useSpeakerBoost?: boolean;
+      speed?: number;
+    };
+  };
+  /** OpenAI configuration. */
+  openai?: {
+    apiKey?: SecretInput;
+    baseUrl?: string;
+    model?: string;
+    /** Voice name (e.g. Puck, Charon, Fenrir, Orus, Kore, Aoede, Leda, Zephyr). */
+    voice?: string;
+  };
+  /** Google Gemini TTS configuration. */
+  gemini?: {
+    /** API key for Google Gemini. Falls back to GOOGLE_API_KEY env var. */
+    apiKey?: string;
+    /** Gemini TTS model (default: gemini-2.5-flash-preview-tts). */
+    model?: string;
+    /** Voice name (e.g. Puck, Charon, Fenrir, Aoide, Kore, Asopus). */
+    voice?: string;
+    /** Optional output format (e.g. audio/mp3, audio/opus, audio/wav). */
+    outputFormat?: string;
+    /** Audio profile instructions to prepend to the text. */
+    audioProfile?: string;
+    /** Name of the speaker to use in the profile prompt. */
+    speakerName?: string;
+  };
+  /** Microsoft Edge (node-edge-tts) configuration. */
+  edge?: {
+    /** Explicitly allow Edge TTS usage (no API key required). */
+    enabled?: boolean;
+    voice?: string;
+    lang?: string;
+    outputFormat?: string;
+    pitch?: string;
+    rate?: string;
+    volume?: string;
+    saveSubtitles?: boolean;
+    proxy?: string;
+    timeoutMs?: number;
+  };
   /** Optional path for local TTS user preferences JSON. */
   prefsPath?: string;
   /** Hard cap for text sent to TTS (chars). */
