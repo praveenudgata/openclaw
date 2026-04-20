@@ -45,6 +45,7 @@ function buildContext(params?: {
     cleaned: "",
     hasThinkDirective: false,
     hasVerboseDirective: false,
+    hasEmotionsDirective: false,
     hasFastDirective: false,
     hasReasoningDirective: false,
     hasTraceDirective: false,

@@ -53,6 +53,7 @@ export {
   type CommandsMessageOptions,
   type CommandsMessageResult,
 } from "./command-status-builders.js";
+import { normalizeEmotionMode } from "../emotion-mode.js";
 import { resolveActiveFallbackState } from "../status/fallback-notice-state.js";
 import { formatProviderModelRef, resolveSelectedAndActiveModel } from "./model-runtime.js";
 import type { ElevatedLevel, ReasoningLevel, ThinkLevel, VerboseLevel } from "./thinking.js";
@@ -128,6 +129,22 @@ function normalizeAuthMode(value?: string): NormalizedAuthMode | undefined {
     return "unknown";
   }
   return undefined;
+}
+
+function resolveEffectiveEmotionMode(
+  args: Pick<StatusArgs, "config" | "agent" | "agentId" | "sessionEntry">,
+): "off" | "on" | "full" {
+  const configuredAgentEmotionDefault = args.agentId
+    ? normalizeEmotionMode(
+        args.config?.agents?.list?.find((entry) => entry.id === args.agentId)?.emotionDefault,
+      )
+    : undefined;
+  return (
+    normalizeEmotionMode(args.sessionEntry?.emotionMode) ??
+    configuredAgentEmotionDefault ??
+    normalizeEmotionMode(args.agent?.emotionDefault) ??
+    "off"
+  );
 }
 
 function resolveConfiguredTextVerbosity(params: {
@@ -645,6 +662,7 @@ export function buildStatusMessage(args: StatusArgs): string {
   const verboseLevel =
     args.resolvedVerbose ?? args.sessionEntry?.verboseLevel ?? args.agent?.verboseDefault ?? "off";
   const fastMode = args.resolvedFast ?? args.sessionEntry?.fastMode ?? false;
+  const emotionMode = resolveEffectiveEmotionMode(args);
   const reasoningLevel = args.resolvedReasoning ?? args.sessionEntry?.reasoningLevel ?? "off";
   const elevatedLevel =
     args.resolvedElevated ??
@@ -711,6 +729,7 @@ export function buildStatusMessage(args: StatusArgs): string {
     textVerbosity ? `Text: ${textVerbosity}` : null,
     verboseLabel,
     traceLabel,
+    emotionMode !== "off" ? `Emotions: ${emotionMode}` : null,
     reasoningLevel !== "off" ? `Reasoning: ${reasoningLevel}` : null,
     elevatedLabel,
   ];

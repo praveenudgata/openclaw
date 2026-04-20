@@ -1,15 +1,20 @@
 import { rmSync } from "node:fs";
 import path from "node:path";
 import type { OpenClawConfig } from "openclaw/plugin-sdk/config-runtime";
-import type { ReplyPayload } from "openclaw/plugin-sdk/reply-payload";
-import type { SpeechProviderPlugin, SpeechSynthesisRequest } from "openclaw/plugin-sdk/speech-core";
+import { setReplyPayloadMetadata, type ReplyPayload } from "openclaw/plugin-sdk/reply-payload";
+import type { SpeechProviderPlugin } from "openclaw/plugin-sdk/speech-core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+type MockSpeechSynthesisRequest = {
+  target?: string;
+  text: string;
+  __providerId: string;
+};
 type MockSpeechSynthesisResult = Awaited<ReturnType<SpeechProviderPlugin["synthesize"]>>;
 
 const synthesizeMock = vi.hoisted(() =>
   vi.fn(
-    async (request: SpeechSynthesisRequest): Promise<MockSpeechSynthesisResult> => ({
+    async (request: MockSpeechSynthesisRequest): Promise<MockSpeechSynthesisResult> => ({
       audioBuffer: Buffer.from("voice"),
       fileExtension: ".ogg",
       outputFormat: "ogg",
@@ -32,12 +37,25 @@ vi.mock("../api.js", async () => {
     label: "Mock",
     autoSelectOrder: 1,
     isConfigured: () => true,
-    synthesize: synthesizeMock,
+    synthesize: (request) => synthesizeMock({ ...request, __providerId: "mock" }),
   };
-  listSpeechProvidersMock.mockImplementation(() => [mockProvider]);
-  getSpeechProviderMock.mockImplementation((providerId: string) =>
-    providerId === "mock" ? mockProvider : null,
-  );
+  const elevenProvider: SpeechProviderPlugin = {
+    id: "elevenlabs",
+    label: "ElevenLabs",
+    autoSelectOrder: 2,
+    isConfigured: () => true,
+    synthesize: (request) => synthesizeMock({ ...request, __providerId: "elevenlabs" }),
+  };
+  listSpeechProvidersMock.mockImplementation(() => [mockProvider, elevenProvider]);
+  getSpeechProviderMock.mockImplementation((providerId: string) => {
+    if (providerId === "mock") {
+      return mockProvider;
+    }
+    if (providerId === "elevenlabs") {
+      return elevenProvider;
+    }
+    return null;
+  });
   return {
     ...actual,
     canonicalizeSpeechProviderId: (providerId: string | undefined) =>
@@ -54,12 +72,12 @@ const { _test, maybeApplyTtsToPayload } = await import("./tts.js");
 
 const nativeVoiceNoteChannels = ["discord", "feishu", "matrix", "telegram", "whatsapp"] as const;
 
-function createTtsConfig(prefsName: string): OpenClawConfig {
+function createTtsConfig(prefsName: string, provider = "mock"): OpenClawConfig {
   return {
     messages: {
       tts: {
         enabled: true,
-        provider: "mock",
+        provider,
         prefsPath: `/tmp/${prefsName}.json`,
       },
     },
@@ -69,6 +87,14 @@ function createTtsConfig(prefsName: string): OpenClawConfig {
 describe("speech-core native voice-note routing", () => {
   afterEach(() => {
     synthesizeMock.mockClear();
+    synthesizeMock.mockImplementation(
+      async (request: MockSpeechSynthesisRequest): Promise<MockSpeechSynthesisResult> => ({
+        audioBuffer: Buffer.from("voice"),
+        fileExtension: ".ogg",
+        outputFormat: "ogg",
+        voiceCompatible: request.target === "voice-note",
+      }),
+    );
   });
 
   it("keeps native voice-note channel support centralized", () => {
@@ -130,6 +156,122 @@ describe("speech-core native voice-note routing", () => {
       expect(result.audioAsVoice).toBeUndefined();
       expect(result.mediaUrl).toMatch(/voice-\d+\.ogg$/);
 
+      mediaDir = result.mediaUrl ? path.dirname(result.mediaUrl) : undefined;
+    } finally {
+      if (mediaDir) {
+        rmSync(mediaDir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("preserves emotion tags for ElevenLabs speech input when raw TTS metadata is present", async () => {
+    const cfg = createTtsConfig("openclaw-speech-core-tts-eleven-test", "elevenlabs");
+    const payload = setReplyPayloadMetadata(
+      {
+        text: "Hello there, friend.",
+      } satisfies ReplyPayload,
+      {
+        ttsSourceText: "[warmly] Hello there, friend.",
+      },
+    );
+
+    let mediaDir: string | undefined;
+    try {
+      const result = await maybeApplyTtsToPayload({
+        payload,
+        cfg,
+        channel: "slack",
+        kind: "final",
+      });
+
+      expect(synthesizeMock).toHaveBeenLastCalledWith(
+        expect.objectContaining({ text: "[warmly] Hello there, friend." }),
+      );
+      mediaDir = result.mediaUrl ? path.dirname(result.mediaUrl) : undefined;
+    } finally {
+      if (mediaDir) {
+        rmSync(mediaDir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("strips emotion tags for non-ElevenLabs speech input", async () => {
+    const cfg = createTtsConfig("openclaw-speech-core-tts-mock-test", "mock");
+    const payload = setReplyPayloadMetadata(
+      {
+        text: "Hello there, friend.",
+      } satisfies ReplyPayload,
+      {
+        ttsSourceText: "[warmly] Hello there, friend.",
+      },
+    );
+
+    let mediaDir: string | undefined;
+    try {
+      const result = await maybeApplyTtsToPayload({
+        payload,
+        cfg,
+        channel: "slack",
+        kind: "final",
+      });
+
+      expect(synthesizeMock).toHaveBeenLastCalledWith(
+        expect.objectContaining({ text: "Hello there, friend." }),
+      );
+      mediaDir = result.mediaUrl ? path.dirname(result.mediaUrl) : undefined;
+    } finally {
+      if (mediaDir) {
+        rmSync(mediaDir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("strips emotion tags before falling back from ElevenLabs to a non-Eleven provider", async () => {
+    const cfg = createTtsConfig("openclaw-speech-core-tts-fallback-test", "elevenlabs");
+    const payload = setReplyPayloadMetadata(
+      {
+        text: "Hello there, friend.",
+      } satisfies ReplyPayload,
+      {
+        ttsSourceText: "[warmly] Hello there, friend.",
+      },
+    );
+
+    synthesizeMock.mockImplementation(async (request: MockSpeechSynthesisRequest) => {
+      if (request.__providerId === "elevenlabs") {
+        throw new Error("elevenlabs unavailable");
+      }
+      return {
+        audioBuffer: Buffer.from("voice"),
+        fileExtension: ".ogg",
+        outputFormat: "ogg",
+        voiceCompatible: request.target === "voice-note",
+      };
+    });
+
+    let mediaDir: string | undefined;
+    try {
+      const result = await maybeApplyTtsToPayload({
+        payload,
+        cfg,
+        channel: "slack",
+        kind: "final",
+      });
+
+      expect(synthesizeMock).toHaveBeenNthCalledWith(
+        1,
+        expect.objectContaining({
+          __providerId: "elevenlabs",
+          text: "[warmly] Hello there, friend.",
+        }),
+      );
+      expect(synthesizeMock).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({
+          __providerId: "mock",
+          text: "Hello there, friend.",
+        }),
+      );
       mediaDir = result.mediaUrl ? path.dirname(result.mediaUrl) : undefined;
     } finally {
       if (mediaDir) {
