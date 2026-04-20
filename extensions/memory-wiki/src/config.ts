@@ -202,6 +202,100 @@ export function resolveDefaultMemoryWikiVaultPath(homedir = os.homedir()): strin
   return path.join(homedir, ".openclaw", "wiki", "main");
 }
 
+/**
+ * Context fields available for `vault.path` template expansion. All fields are
+ * optional; missing values expand to an empty string so callers can detect
+ * unresolved templates via {@link containsVaultPathTemplate}.
+ */
+export type VaultPathTemplateContext = {
+  workspaceDir?: string;
+  agentDir?: string;
+  agentId?: string;
+  sessionKey?: string;
+};
+
+const VAULT_PATH_TEMPLATE_TOKENS = ["workspaceDir", "agentDir", "agentId", "sessionKey"] as const;
+
+const VAULT_PATH_TEMPLATE_DETECT = new RegExp(`\\{(${VAULT_PATH_TEMPLATE_TOKENS.join("|")})\\}`);
+
+const VAULT_PATH_TEMPLATE_PATTERN = new RegExp(
+  `\\{(${VAULT_PATH_TEMPLATE_TOKENS.join("|")})\\}`,
+  "g",
+);
+
+// Broader check used after expansion to gate `path.normalize`. Matches any
+// `{word}` placeholder, not just the four known tokens, so a typo like
+// `{tenant}` in a multi-tenant config still blocks normalization — otherwise
+// `path.normalize("/tmp/workspace/{tenant}/../wiki")` collapses to
+// `/tmp/workspace/wiki` and silently redirects the vault.
+const VAULT_PATH_ANY_PLACEHOLDER = /\{[^{}/]+\}/;
+
+export function containsVaultPathTemplate(candidatePath: string): boolean {
+  return VAULT_PATH_TEMPLATE_DETECT.test(candidatePath);
+}
+
+/**
+ * Expand `{workspaceDir}`, `{agentDir}`, `{agentId}`, `{sessionKey}` placeholders
+ * in a vault path using the supplied tool invocation context. Tokens whose
+ * context value is absent (or empty) are preserved literally in the output
+ * (e.g. `{workspaceDir}/wiki` stays `{workspaceDir}/wiki`) so downstream
+ * filesystem operations fail visibly instead of silently collapsing the path
+ * into a different tenant's vault, the process CWD, or the filesystem root —
+ * for example when a plugin tool server resolves tools with a context that
+ * does not populate workspace/agent/session fields.
+ *
+ * Normalization is only applied when every placeholder was resolved. Running
+ * `path.normalize` over a path that still contains `{...}` segments would
+ * collapse traversal that references those segments —
+ * `path.normalize("{workspaceDir}/../wiki")` returns `"wiki"`, a CWD-relative
+ * path — re-introducing the exact silent-redirect failure mode the literal
+ * preservation guards against. The gate uses a broader `\{word\}` match
+ * (not just the four known tokens), so typos like `{tenant}` also block
+ * normalization and fail loudly at the filesystem layer instead of silently
+ * redirecting to a neighbouring tenant.
+ */
+export function expandVaultPathTemplate(
+  templatePath: string,
+  ctx: VaultPathTemplateContext,
+): string {
+  if (!containsVaultPathTemplate(templatePath)) {
+    return templatePath;
+  }
+  const expanded = templatePath.replace(
+    VAULT_PATH_TEMPLATE_PATTERN,
+    (match, token: (typeof VAULT_PATH_TEMPLATE_TOKENS)[number]) => {
+      const value = ctx[token];
+      return value != null && value !== "" ? value : match;
+    },
+  );
+  if (VAULT_PATH_ANY_PLACEHOLDER.test(expanded)) {
+    return expanded;
+  }
+  return path.normalize(expanded);
+}
+
+/**
+ * Return a {@link ResolvedMemoryWikiConfig} with `vault.path` expanded against
+ * the supplied invocation context. If the path has no template tokens the
+ * input config is returned unchanged (identity) so the fast path allocates
+ * nothing.
+ */
+export function resolveMemoryWikiConfigForCtx(
+  base: ResolvedMemoryWikiConfig,
+  ctx: VaultPathTemplateContext,
+): ResolvedMemoryWikiConfig {
+  if (!containsVaultPathTemplate(base.vault.path)) {
+    return base;
+  }
+  return {
+    ...base,
+    vault: {
+      ...base.vault,
+      path: expandVaultPathTemplate(base.vault.path, ctx),
+    },
+  };
+}
+
 export function resolveMemoryWikiConfig(
   config: MemoryWikiPluginConfig | undefined,
   options?: { homedir?: string },
