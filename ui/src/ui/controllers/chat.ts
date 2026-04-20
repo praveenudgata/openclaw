@@ -17,6 +17,7 @@ const STARTUP_CHAT_HISTORY_RETRY_TIMEOUT_MS = 60_000;
 const STARTUP_CHAT_HISTORY_DEFAULT_RETRY_MS = 500;
 const STARTUP_CHAT_HISTORY_MAX_RETRY_MS = 5_000;
 const chatHistoryRequestVersions = new WeakMap<object, number>();
+const chatTimelineVersions = new WeakMap<object, number>();
 
 function beginChatHistoryRequest(state: ChatState): number {
   const key = state as object;
@@ -29,12 +30,30 @@ function isLatestChatHistoryRequest(state: ChatState, version: number): boolean 
   return chatHistoryRequestVersions.get(state as object) === version;
 }
 
+function getChatTimelineVersion(state: ChatState): number {
+  return chatTimelineVersions.get(state as object) ?? 0;
+}
+
+function bumpChatTimelineVersion(state: ChatState): number {
+  const key = state as object;
+  const nextVersion = getChatTimelineVersion(state) + 1;
+  chatTimelineVersions.set(key, nextVersion);
+  return nextVersion;
+}
+
 function shouldApplyChatHistoryResult(
   state: ChatState,
   version: number,
   sessionKey: string,
+  timelineVersion: number,
 ): boolean {
-  return isLatestChatHistoryRequest(state, version) && state.sessionKey === sessionKey;
+  return (
+    isLatestChatHistoryRequest(state, version) &&
+    state.sessionKey === sessionKey &&
+    getChatTimelineVersion(state) === timelineVersion &&
+    state.chatRunId === null &&
+    state.chatStreamStartedAt === null
+  );
 }
 
 function isSilentReplyStream(text: string): boolean {
@@ -142,6 +161,7 @@ export async function loadChatHistory(state: ChatState) {
   }
   const sessionKey = state.sessionKey;
   const requestVersion = beginChatHistoryRequest(state);
+  const timelineVersion = getChatTimelineVersion(state);
   const startedAt = Date.now();
   state.chatLoading = true;
   state.lastError = null;
@@ -158,7 +178,7 @@ export async function loadChatHistory(state: ChatState) {
         );
         break;
       } catch (err) {
-        if (!shouldApplyChatHistoryResult(state, requestVersion, sessionKey)) {
+        if (!shouldApplyChatHistoryResult(state, requestVersion, sessionKey, timelineVersion)) {
           return;
         }
         const withinStartupRetryWindow =
@@ -173,7 +193,7 @@ export async function loadChatHistory(state: ChatState) {
         throw err;
       }
     }
-    if (!shouldApplyChatHistoryResult(state, requestVersion, sessionKey)) {
+    if (!shouldApplyChatHistoryResult(state, requestVersion, sessionKey, timelineVersion)) {
       return;
     }
     const messages = Array.isArray(res.messages) ? res.messages : [];
@@ -185,7 +205,7 @@ export async function loadChatHistory(state: ChatState) {
     state.chatStream = null;
     state.chatStreamStartedAt = null;
   } catch (err) {
-    if (!shouldApplyChatHistoryResult(state, requestVersion, sessionKey)) {
+    if (!shouldApplyChatHistoryResult(state, requestVersion, sessionKey, timelineVersion)) {
       return;
     }
     if (isMissingOperatorReadScopeError(err)) {
@@ -404,6 +424,7 @@ export async function sendChatMessage(
     }
   }
 
+  bumpChatTimelineVersion(state);
   state.chatMessages = [
     ...state.chatMessages,
     {
@@ -514,6 +535,7 @@ export function handleChatEvent(state: ChatState, payload?: ChatEventPayload) {
       state.chatStream = mergeStreamingAssistantMessage(state.chatStream, next);
     }
   } else if (payload.state === "final") {
+    bumpChatTimelineVersion(state);
     const finalMessage = normalizeFinalAssistantMessage(payload.message);
     if (finalMessage && !isAssistantSilentReply(finalMessage)) {
       state.chatMessages = [...state.chatMessages, finalMessage];
@@ -527,6 +549,7 @@ export function handleChatEvent(state: ChatState, payload?: ChatEventPayload) {
     state.chatRunId = null;
     state.chatStreamStartedAt = null;
   } else if (payload.state === "aborted") {
+    bumpChatTimelineVersion(state);
     const normalizedMessage = normalizeAbortedAssistantMessage(payload.message);
     if (normalizedMessage && !isAssistantSilentReply(normalizedMessage)) {
       state.chatMessages = [...state.chatMessages, normalizedMessage];
@@ -540,6 +563,7 @@ export function handleChatEvent(state: ChatState, payload?: ChatEventPayload) {
     state.chatRunId = null;
     state.chatStreamStartedAt = null;
   } else if (payload.state === "error") {
+    bumpChatTimelineVersion(state);
     state.chatStream = null;
     state.chatRunId = null;
     state.chatStreamStartedAt = null;

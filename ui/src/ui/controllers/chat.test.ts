@@ -931,4 +931,40 @@ describe("loadChatHistory", () => {
     ]);
     expect(state.chatThinkingLevel).toBe("low");
   });
+
+  it("ignores stale history responses once a new chat run starts", async () => {
+    const historyRequest = createDeferred<{ messages: Array<unknown>; thinkingLevel?: string }>();
+    const request = vi.fn((method: string) => {
+      if (method === "chat.history") {
+        return historyRequest.promise;
+      }
+      if (method === "chat.send") {
+        return Promise.resolve({ ok: true });
+      }
+      throw new Error(`Unexpected method: ${method}`);
+    });
+    const state = createState({
+      connected: true,
+      client: { request } as unknown as ChatState["client"],
+      chatMessages: [{ role: "assistant", content: [{ type: "text", text: "visible old" }] }],
+    });
+
+    const historyLoad = loadChatHistory(state);
+    await sendChatMessage(state, "my new message");
+
+    historyRequest.resolve({
+      messages: [{ role: "assistant", content: [{ type: "text", text: "stale history" }] }],
+      thinkingLevel: "low",
+    });
+    await historyLoad;
+
+    expect(state.chatLoading).toBe(false);
+    expect(state.chatRunId).not.toBeNull();
+    expect(state.chatStreamStartedAt).not.toBeNull();
+    expect(state.chatMessages).toEqual([
+      { role: "assistant", content: [{ type: "text", text: "visible old" }] },
+      { role: "user", content: [{ type: "text", text: "my new message" }], timestamp: expect.any(Number) },
+    ]);
+    expect(state.chatThinkingLevel).toBeNull();
+  });
 });
