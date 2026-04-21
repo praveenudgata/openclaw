@@ -10,6 +10,12 @@ import { readLoggingConfig, shouldSkipMutatingLoggingConfigRead } from "./config
 import { resolveEnvLogLevelOverride } from "./env-log-level.js";
 import { type LogLevel, levelToMinLevel, normalizeLogLevel } from "./levels.js";
 import { resolveNodeRequireFromMeta } from "./node-require.js";
+import { sanitizeLogRecordForSink } from "./redact-sink.js";
+import {
+  resolveRedactOptions,
+  getDefaultRedactPatterns,
+  type ResolvedRedactOptions,
+} from "./redact.js";
 import { loggingState } from "./state.js";
 import { formatTimestamp } from "./timestamps.js";
 import type { LoggerSettings } from "./types.js";
@@ -41,6 +47,25 @@ function resolveDefaultLogFile(defaultLogDir: string): string {
     : `${POSIX_OPENCLAW_TMP_DIR}/openclaw.log`;
 }
 
+/**
+ * Resolve sink-level redaction options without triggering a mutating config load.
+ *
+ * `resolveRedactOptions()` with no arguments falls through to
+ * `resolveConfigRedaction()`, which calls `loadConfig()` directly and can
+ * persist `ownerDisplaySecret` as a side effect. This helper takes the safer
+ * path: it reads logging config via `readLoggingConfig()` (which already
+ * honours `shouldSkipMutatingLoggingConfigRead()`), then forwards the result
+ * as an *explicit* `RedactOptions` argument so `resolveRedactOptions` never
+ * reaches `resolveConfigRedaction()` during `openclaw config schema|validate`.
+ */
+function resolveSinkRedactOptions(): ResolvedRedactOptions {
+  const cfg = readLoggingConfig();
+  return resolveRedactOptions({
+    mode: cfg?.redactSensitive ?? undefined,
+    patterns: cfg?.redactPatterns ?? getDefaultRedactPatterns(),
+  });
+}
+
 export const DEFAULT_LOG_DIR = resolveDefaultLogDir();
 export const DEFAULT_LOG_FILE = resolveDefaultLogFile(DEFAULT_LOG_DIR); // legacy single-file path
 
@@ -64,13 +89,17 @@ export type LogTransport = (logObj: LogTransportRecord) => void;
 
 const externalTransports = new Set<LogTransport>();
 
-function attachExternalTransport(logger: TsLogger<LogObj>, transport: LogTransport): void {
+function attachExternalTransport(
+  logger: TsLogger<LogObj>,
+  transport: LogTransport,
+  redaction: ResolvedRedactOptions,
+): void {
   logger.attachTransport((logObj: LogObj) => {
     if (!externalTransports.has(transport)) {
       return;
     }
     try {
-      transport(logObj as LogTransportRecord);
+      transport(sanitizeLogRecordForSink(logObj as LogTransportRecord, redaction));
     } catch {
       // never block on logging failures
     }
@@ -156,15 +185,25 @@ function buildLogger(settings: ResolvedSettings): TsLogger<LogObj> {
     minLevel: levelToMinLevel(settings.level),
     type: "hidden", // no ansi formatting
   });
+  // Resolve redaction lazily so the silent fast path (default Vitest runs with no
+  // external transport) does not touch logging config. Cache on first use so the
+  // file-sink hot path and all external transports share a single resolution.
+  let cachedRedaction: ResolvedRedactOptions | undefined;
+  const getSinkRedaction = (): ResolvedRedactOptions =>
+    (cachedRedaction ??= resolveSinkRedactOptions());
 
   // Silent logging does not write files; skip all filesystem setup in this path.
   if (settings.level === "silent") {
-    for (const transport of externalTransports) {
-      attachExternalTransport(logger, transport);
+    if (externalTransports.size > 0) {
+      const redaction = getSinkRedaction();
+      for (const transport of externalTransports) {
+        attachExternalTransport(logger, transport, redaction);
+      }
     }
     return logger;
   }
 
+  const sinkRedaction = getSinkRedaction();
   fs.mkdirSync(path.dirname(settings.file), { recursive: true });
   // Clean up stale rolling logs when using a dated log filename.
   if (isRollingPath(settings.file)) {
@@ -176,7 +215,8 @@ function buildLogger(settings: ResolvedSettings): TsLogger<LogObj> {
   logger.attachTransport((logObj: LogObj) => {
     try {
       const time = formatTimestamp(logObj.date ?? new Date(), { style: "long" });
-      const line = JSON.stringify({ ...logObj, time });
+      const sanitizedLogObj = sanitizeLogRecordForSink({ ...logObj, time }, sinkRedaction);
+      const line = JSON.stringify(sanitizedLogObj);
       const payload = `${line}\n`;
       const payloadBytes = Buffer.byteLength(payload, "utf8");
       const nextBytes = currentFileBytes + payloadBytes;
@@ -204,7 +244,7 @@ function buildLogger(settings: ResolvedSettings): TsLogger<LogObj> {
     }
   });
   for (const transport of externalTransports) {
-    attachExternalTransport(logger, transport);
+    attachExternalTransport(logger, transport, sinkRedaction);
   }
 
   return logger;
@@ -316,7 +356,7 @@ export function registerLogTransport(transport: LogTransport): () => void {
   externalTransports.add(transport);
   const logger = loggingState.cachedLogger as TsLogger<LogObj> | null;
   if (logger) {
-    attachExternalTransport(logger, transport);
+    attachExternalTransport(logger, transport, resolveSinkRedactOptions());
   }
   return () => {
     externalTransports.delete(transport);
