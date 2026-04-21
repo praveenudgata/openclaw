@@ -14,7 +14,7 @@ import {
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { sleepWithAbort } from "../../infra/backoff.js";
 import { formatErrorMessage } from "../../infra/errors.js";
-import { DeliveryError, type OutboundDeliveryResult } from "../../infra/outbound/deliver.js";
+import type { DeliveryError, OutboundDeliveryResult } from "../../infra/outbound/deliver.js";
 import { normalizeTargetForProvider } from "../../infra/outbound/target-normalization.js";
 import { hasReplyPayloadContent } from "../../interactive/payload.js";
 import {
@@ -370,6 +370,14 @@ export function getCompletedDirectCronDeliveriesCountForTests(): number {
   return COMPLETED_DIRECT_CRON_DELIVERIES.size;
 }
 
+function isDeliveryError(err: unknown): err is DeliveryError {
+  return (
+    err instanceof Error &&
+    err.name === "DeliveryError" &&
+    Array.isArray((err as { sentBeforeError?: unknown }).sentBeforeError)
+  );
+}
+
 function summarizeDirectCronDeliveryError(error: unknown): string {
   if (error instanceof Error) {
     return error.message || "error";
@@ -420,7 +428,7 @@ async function retryTransientDirectCronDelivery<T>(params: {
         delayMs == null ||
         !isTransientDirectCronDeliveryError(err) ||
         params.signal?.aborted ||
-        err instanceof DeliveryError
+        isDeliveryError(err)
       ) {
         throw err;
       }
@@ -655,7 +663,7 @@ export async function dispatchCronDelivery(
       }
       return null;
     } catch (err) {
-      if (err instanceof DeliveryError && err.sentBeforeError.length > 0) {
+      if (isDeliveryError(err) && err.sentBeforeError.length > 0) {
         // Partial send: cache as delivered to prevent scheduler replay from
         // duplicating the already-sent payloads. Accepts truncation over
         // duplication — same trade-off bestEffort makes (#57766).
