@@ -5,6 +5,7 @@ import {
   resolveChunkMode,
   resolveTextChunkLimit,
 } from "../../auto-reply/chunk.js";
+import type { DroppedMediaItem, DroppedMediaReasonCode } from "../../auto-reply/reply-payload.js";
 import type { ReplyPayload } from "../../auto-reply/types.js";
 import { loadChannelOutboundAdapter } from "../../channels/plugins/outbound/load.js";
 import type {
@@ -49,6 +50,29 @@ export { normalizeOutboundPayloads } from "./payloads.js";
 export { resolveOutboundSendDep, type OutboundSendDeps } from "./send-deps.js";
 
 const log = createSubsystemLogger("outbound/deliver");
+
+const REASON_LABELS: Record<DroppedMediaReasonCode, string> = {
+  "normalization-failed": "file not accessible",
+  "blocked-path": "file path blocked",
+  "file-not-accessible": "file not accessible",
+  "data-url-rejected": "data URL not supported",
+  unknown: "file not accessible",
+};
+
+export function formatDroppedMediaNotice(dropped: readonly DroppedMediaItem[]): string {
+  if (dropped.length === 0) {
+    return "";
+  }
+  if (dropped.length === 1) {
+    const item = dropped[0];
+    return `\u26a0 Attachment not sent: \`${item.displayName}\` (${REASON_LABELS[item.code]})`;
+  }
+  const lines = dropped.map(
+    (item) => `\u2022 \`${item.displayName}\` \u2014 ${REASON_LABELS[item.code]}`,
+  );
+  return `\u26a0 ${dropped.length} attachments not sent:\n${lines.join("\n")}`;
+}
+
 let transcriptRuntimePromise:
   | Promise<typeof import("../../config/sessions/transcript.runtime.js")>
   | undefined;
@@ -310,7 +334,7 @@ type MessageSentEvent = {
 function normalizeEmptyPayloadForDelivery(payload: ReplyPayload): ReplyPayload | null {
   const text = typeof payload.text === "string" ? payload.text : "";
   if (!text.trim()) {
-    if (!hasReplyPayloadContent({ ...payload, text })) {
+    if (!hasReplyPayloadContent({ ...payload, text }) && !payload.droppedMedia?.length) {
       return null;
     }
     if (text) {
@@ -665,8 +689,11 @@ async function deliverOutboundPayloadsCore(
       },
     );
   }
-  for (const payload of normalizedPayloads) {
+  const deliveredPayloadIndices = new Set<number>();
+  for (let payloadIndex = 0; payloadIndex < normalizedPayloads.length; payloadIndex++) {
+    const payload = normalizedPayloads[payloadIndex];
     let payloadSummary = buildPayloadSummary(payload);
+    let payloadDelivered = false;
     try {
       throwIfAborted(abortSignal);
 
@@ -683,8 +710,29 @@ async function deliverOutboundPayloadsCore(
       if (hookResult.cancelled) {
         continue;
       }
-      const effectivePayload = hookResult.payload;
+      payloadDelivered = true;
+      let effectivePayload = hookResult.payload;
       payloadSummary = hookResult.payloadSummary;
+
+      // Append dropped-media user notice to text before sending.
+      // Note: this runs after normalizePayloadsForChannelDelivery, so the notice
+      // bypasses channel-specific text normalization. This is acceptable because
+      // the notice is a short generated string with displayNames already sanitized
+      // by sanitizeMediaDisplayName (no raw user paths or data: payloads).
+      if (payloadSummary.droppedMedia?.length) {
+        const notice = formatDroppedMediaNotice(payloadSummary.droppedMedia);
+        if (notice) {
+          const separator = payloadSummary.text.trim() ? "\n\n" : "";
+          effectivePayload = {
+            ...effectivePayload,
+            text: (effectivePayload.text ?? "") + separator + notice,
+          };
+          payloadSummary = {
+            ...payloadSummary,
+            text: payloadSummary.text + separator + notice,
+          };
+        }
+      }
 
       params.onPayload?.(payloadSummary);
       const sendOverrides = {
@@ -778,6 +826,7 @@ async function deliverOutboundPayloadsCore(
         messageId: lastMessageId,
       });
     } catch (err) {
+      payloadDelivered = false;
       emitMessageSent({
         success: false,
         content: payloadSummary.text,
@@ -787,19 +836,31 @@ async function deliverOutboundPayloadsCore(
         throw err;
       }
       params.onError?.(err, payloadSummary);
+    } finally {
+      if (payloadDelivered) {
+        deliveredPayloadIndices.add(payloadIndex);
+      }
     }
   }
   if (params.mirror && results.length > 0) {
+    // Collect dropped-media from all payloads regardless of delivery status.
+    // A drop event means media was silently removed; that should always be
+    // recorded in the transcript for auditability even if the text payload
+    // itself failed or was cancelled.
+    const allDropped = normalizedPayloads.flatMap((p) => p.droppedMedia ?? []);
+    const droppedNotice = allDropped.length > 0 ? formatDroppedMediaNotice(allDropped) : "";
     const mirrorText = resolveMirroredTranscriptText({
       text: params.mirror.text,
       mediaUrls: params.mirror.mediaUrls,
     });
-    if (mirrorText) {
+    const combinedMirrorText =
+      [mirrorText, droppedNotice].filter(Boolean).join("\n\n") || undefined;
+    if (combinedMirrorText) {
       const { appendAssistantMessageToSessionTranscript } = await loadTranscriptRuntime();
       await appendAssistantMessageToSessionTranscript({
         agentId: params.mirror.agentId,
         sessionKey: params.mirror.sessionKey,
-        text: mirrorText,
+        text: combinedMirrorText,
         idempotencyKey: params.mirror.idempotencyKey,
       });
     }
