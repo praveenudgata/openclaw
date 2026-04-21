@@ -1,3 +1,4 @@
+import type { FallbackAttempt } from "../../agents/model-fallback.types.js";
 import type { SkillSnapshot } from "../../agents/skills.js";
 import type { ThinkLevel, VerboseLevel } from "../../auto-reply/thinking.js";
 import type { AgentDefaultsConfig } from "../../config/types.agent-defaults.js";
@@ -61,6 +62,12 @@ export type CronExecutionResult = {
   runResult: CronPromptRunResult;
   fallbackProvider: string;
   fallbackModel: string;
+  /** Provider from config/model-selection before any fallback. Updated on LiveSessionModelSwitchError. */
+  configuredProvider: string;
+  /** Model from config/model-selection before any fallback. Updated on LiveSessionModelSwitchError. */
+  configuredModel: string;
+  /** Fallback attempts from the last runWithModelFallback call. */
+  fallbackAttempts: FallbackAttempt[];
   runStartedAt: number;
   runEndedAt: number;
   liveSelection: CronLiveSelection;
@@ -110,6 +117,7 @@ export function createCronPromptExecutor(params: {
   let runResult: CronPromptRunResult | undefined;
   let fallbackProvider = params.liveSelection.provider;
   let fallbackModel = params.liveSelection.model;
+  let fallbackAttempts: FallbackAttempt[] = [];
   let runEndedAt = Date.now();
   let bootstrapPromptWarningSignaturesSeen = resolveBootstrapWarningSignaturesSeen(
     params.cronSession.sessionEntry.systemPromptReport,
@@ -218,6 +226,7 @@ export function createCronPromptExecutor(params: {
     runResult = fallbackResult.result;
     fallbackProvider = fallbackResult.provider;
     fallbackModel = fallbackResult.model;
+    fallbackAttempts = [...fallbackAttempts, ...(fallbackResult.attempts ?? [])];
     params.liveSelection.provider = fallbackResult.provider;
     params.liveSelection.model = fallbackResult.model;
     runEndedAt = Date.now();
@@ -229,6 +238,7 @@ export function createCronPromptExecutor(params: {
       runResult,
       fallbackProvider,
       fallbackModel,
+      fallbackAttempts,
       runEndedAt,
       liveSelection: params.liveSelection,
     }),
@@ -300,6 +310,11 @@ export async function executeCronRun(params: {
   });
 
   const runStartedAt = params.runStartedAt ?? Date.now();
+  // Snapshot the configured provider/model before the retry loop so we can
+  // detect fallback usage later. Updated on LiveSessionModelSwitchError
+  // (model switch = new configured target, not a fallback).
+  let configuredProvider = params.liveSelection.provider;
+  let configuredModel = params.liveSelection.model;
   const MAX_MODEL_SWITCH_RETRIES = 2;
   let modelSwitchRetries = 0;
   while (true) {
@@ -323,6 +338,9 @@ export async function executeCronRun(params: {
       params.liveSelection.authProfileIdSource = err.authProfileId
         ? err.authProfileIdSource
         : undefined;
+      // A model switch changes the configured target, not a fallback.
+      configuredProvider = err.provider;
+      configuredModel = err.model;
       syncCronSessionLiveSelection({
         entry: params.cronSession.sessionEntry,
         liveSelection: params.liveSelection,
@@ -338,7 +356,8 @@ export async function executeCronRun(params: {
     }
   }
 
-  let { runResult, fallbackProvider, fallbackModel, runEndedAt } = executor.getState();
+  let { runResult, fallbackProvider, fallbackModel, fallbackAttempts, runEndedAt } =
+    executor.getState();
   if (!runResult) {
     throw new Error("cron isolated run returned no result");
   }
@@ -383,7 +402,8 @@ export async function executeCronRun(params: {
         "Use tools when needed, including sessions_spawn for parallel subtasks, wait for spawned subagents to finish, then return only the final summary.",
       ].join(" ");
       await executor.runPrompt(continuationPrompt);
-      ({ runResult, fallbackProvider, fallbackModel, runEndedAt } = executor.getState());
+      ({ runResult, fallbackProvider, fallbackModel, fallbackAttempts, runEndedAt } =
+        executor.getState());
     }
   }
 
@@ -394,6 +414,9 @@ export async function executeCronRun(params: {
     runResult,
     fallbackProvider,
     fallbackModel,
+    fallbackAttempts,
+    configuredProvider,
+    configuredModel,
     runStartedAt,
     runEndedAt,
     liveSelection: params.liveSelection,
